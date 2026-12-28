@@ -19,7 +19,7 @@ const state = {
   q: "", sort: "added", seed: newSeed(), offset: 0, total: 0, items: [], byId: new Map(),
   loading: false, done: false, gen: 0,
   selecting: false, selected: new Set(), lastClicked: null,
-  tags: [], untagged: 0, editTags: false,
+  tags: [], untagged: 0,
   folders: [], expanded: new Set(store0("expanded", [])), tab: store0("tab", "tags"),
   cur: null, mode: "direct", tcOffset: 0, seekTarget: null, loop: false,
   status: null, knownCount: null,
@@ -268,29 +268,35 @@ function renderTags() {
     ? list.map((t) => {
       const cls = active.has(t.name) ? (active.get(t.name) ? " excluded" : " active") : "";
       return `<li><button class="tagrow${cls}" data-tag="${esc(t.name)}"><span class="tname">${esc(t.name)}</span>
-        <span class="count">${t.count}</span><span class="tedit"><span data-act="rename" title="Rename / merge">✎</span><span data-act="delete" title="Delete tag">✕</span></span></button></li>`;
+        <span class="count">${t.count}</span></button><button class="fmore" data-tag="${esc(t.name)}" title="More" aria-label="More for ${esc(t.name)}" aria-haspopup="menu">⋯</button></li>`;
     }).join("")
     : `<li class="side-hint">${state.tags.length ? "No tags match" : "No tags yet. Open a video and add some."}</li>`;
 }
-els.tagList.addEventListener("click", async (e) => {
+els.tagList.addEventListener("click", (e) => {
+  const more = e.target.closest(".fmore");
+  if (more) {
+    if (Date.now() < ctx.mute) return;
+    const r = more.getBoundingClientRect();
+    return openMenu(r.left, r.bottom + 4, tagMenu(more.dataset.tag));
+  }
   const row = e.target.closest(".tagrow"); if (!row) return;
-  const name = row.dataset.tag;
-  const act = e.target.dataset.act;
-  if (act === "rename") {
-    const to = prompt(`Rename tag “${name}” to (an existing name merges them):`, name);
-    if (!to || to.trim().toLowerCase() === name) return;
-    try { await api("/api/tags/rename", { method: "POST", body: { from: name, to } }); await loadTags(); reset(); } catch (err) { toast(err.message); }
-    return;
-  }
-  if (act === "delete") {
-    const t = state.tags.find((x) => x.name === name);
-    if (!confirm(`Remove tag “${name}” from ${t ? t.count : "all"} video(s)?`)) return;
-    try { await api("/api/tags/delete", { method: "POST", body: { name } }); await loadTags(); reset(); } catch (err) { toast(err.message); }
-    return;
-  }
-  toggleTagInQuery(name, e.shiftKey || e.altKey);
+  toggleTagInQuery(row.dataset.tag, e.shiftKey || e.altKey);
   closeSidebarMobile();
 });
+els.tagList.addEventListener("contextmenu", (e) => {
+  const li = e.target.closest("li"), row = li && li.querySelector(".tagrow"); if (!row || e.shiftKey) return;
+  e.preventDefault(); openMenu(e.clientX, e.clientY, tagMenu(row.dataset.tag));
+});
+function tagMenu(name) {
+  const only = (tok) => () => { setQuery(tokens(state.q).filter((t) => !tokTag(t)).concat(tok).join(" ")); closeSidebarMobile(); };
+  return [
+    { label: "Show only this tag", run: only("#" + name) },
+    { label: "Hide videos with this tag", run: only("-#" + name) },
+    "-",
+    { label: "Rename…", run: () => askRenameTag(name) },
+    { label: "Delete tag…", danger: true, run: () => askDeleteTag(name) },
+  ];
+}
 els.untaggedBtn.onclick = () => {
   const toks = tokens(state.q);
   const has = toks.includes("is:untagged");
@@ -298,11 +304,6 @@ els.untaggedBtn.onclick = () => {
   closeSidebarMobile();
 };
 els.tagFilter.addEventListener("input", renderTags);
-$("#manageTags").onclick = () => {
-  state.editTags = !state.editTags;
-  els.sidebar.classList.toggle("editing", state.editTags);
-  $("#manageTags").textContent = state.editTags ? "Done" : "Edit";
-};
 $("#sidebarToggle").onclick = () => { document.body.classList.toggle("side-open"); $("#backdrop").hidden = !document.body.classList.contains("side-open"); };
 $("#backdrop").onclick = closeSidebarMobile;
 function closeSidebarMobile() { document.body.classList.remove("side-open"); $("#backdrop").hidden = true; }
@@ -1125,13 +1126,13 @@ const ren = { dlg: $("#renameDialog"), form: $("#renameForm"), err: $("#renameEr
 const del = { dlg: $("#deleteDialog"), go: $("#deleteGo"), list: [] };
 document.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => b.closest("dialog").close()));
 function askRename(v) {
-  ren.v = v; ren.folder = null; ren.err.hidden = true; $("#renameTitle").textContent = "Rename";
+  ren.v = v; ren.folder = ren.tag = null; ren.err.hidden = $("#renameHint").hidden = true; $("#renameTitle").textContent = "Rename";
   ren.form.name.value = baseName(v.name);
   $("#renameExt").textContent = v.name.slice(baseName(v.name).length);
   ren.dlg.showModal(); ren.form.name.select();
 }
 function askRenameFolder(x) {
-  ren.folder = x; ren.err.hidden = true; $("#renameTitle").textContent = "Rename folder";
+  ren.folder = x; ren.tag = null; ren.err.hidden = $("#renameHint").hidden = true; $("#renameTitle").textContent = "Rename folder";
   ren.form.name.value = x.name; $("#renameExt").textContent = "";
   ren.dlg.showModal(); ren.form.name.select();
 }
@@ -1150,8 +1151,33 @@ async function renameFolder() {
   else reset();
   toast("Folder renamed");
 }
+function askRenameTag(name) {
+  ren.tag = name; ren.folder = null; ren.err.hidden = $("#renameHint").hidden = true; $("#renameTitle").textContent = "Rename tag";
+  ren.form.name.value = name; $("#renameExt").textContent = "";
+  ren.dlg.showModal(); ren.form.name.select();
+}
+// the same clean-up the server does: lowercase, dashes for spaces
+const cleanTag = (s) => s.trim().replace(/^#+/, "").trim().toLowerCase().replace(/\s+/g, "-").replace(/,/g, "").slice(0, 64);
+ren.form.name.addEventListener("input", () => {
+  if (!ren.tag) return;
+  const to = cleanTag(ren.form.name.value), other = to !== ren.tag && state.tags.find((t) => t.name === to), hint = $("#renameHint");
+  hint.textContent = other ? `“${to}” already exists (${other.count} video${other.count === 1 ? "" : "s"}). The two tags will be merged.`
+    : to && to !== ren.form.name.value.trim() ? `Will be saved as “${to}”` : "";
+  hint.hidden = !hint.textContent;
+});
+async function renameTag() {
+  const from = ren.tag, r = await api("/api/tags/rename", { method: "POST", body: { from, to: ren.form.name.value } });
+  ren.dlg.close();
+  const q = tokens(state.q).map((t) => { const x = tokTag(t); return x && x.name === from ? (x.neg ? "-#" : "#") + r.name : t; });
+  await loadTags(); setQuery([...new Set(q)].join(" "));
+  if (r.name !== from) toast(`Renamed to “${r.name}”`);
+}
 ren.form.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (ren.tag) {
+    try { await renameTag(); } catch (err) { ren.err.textContent = err.message; ren.err.hidden = false; }
+    return;
+  }
   if (ren.folder) {
     try { await renameFolder(); } catch (err) { ren.err.textContent = err.message; ren.err.hidden = false; }
     return;
@@ -1170,14 +1196,28 @@ ren.form.addEventListener("submit", async (e) => {
 });
 function askDelete(list) {
   if (!list.length) return toast("Select some videos first");
-  del.list = list;
+  del.list = list; del.tag = null; $("#deleteList").hidden = false;
+  $("#deleteText").textContent = "The files are deleted from your server for good. This can't be undone.";
   const n = list.length, size = list.reduce((s, v) => s + (v.size || 0), 0);
   $("#deleteTitle").textContent = n === 1 ? "Delete this video?" : `Delete ${n} videos?`;
   $("#deleteList").innerHTML = list.slice(0, 100).map((v) => `<li>${esc(v.rel)}</li>`).join("") + (n > 100 ? `<li>and ${n - 100} more</li>` : "");
   del.go.textContent = `Delete ${n === 1 ? "" : n + " videos "}(${fmtSize(size)})`; del.go.disabled = false;
   del.dlg.showModal();
 }
+function askDeleteTag(name) {
+  const t = state.tags.find((x) => x.name === name), n = t ? t.count : 0;
+  del.tag = name; $("#deleteTitle").textContent = `Delete the tag “${name}”?`; $("#deleteList").hidden = true;
+  $("#deleteText").textContent = `It will be removed from ${n} video${n === 1 ? "" : "s"}. The videos themselves stay.`;
+  del.go.textContent = "Delete tag"; del.go.disabled = false; del.dlg.showModal();
+}
 del.go.onclick = async () => {
+  if (del.tag) {
+    const name = del.tag;
+    try { await api("/api/tags/delete", { method: "POST", body: { name } }); } catch (e) { del.dlg.close(); return toast(e.message); }
+    del.dlg.close(); await loadTags();
+    setQuery(tokens(state.q).filter((t) => { const x = tokTag(t); return !(x && x.name === name); }).join(" "));
+    return toast("Tag deleted");
+  }
   del.go.disabled = true; del.go.textContent = "Deleting…";
   const list = del.list;
   let r;

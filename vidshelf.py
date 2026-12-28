@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.12.0"
+__version__ = "1.12.1"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -2115,7 +2115,7 @@ def r_rename_tag(h):
     body = h.json_body()
     old, new = norm_tag(str(body.get("from", ""))), norm_tag(str(body.get("to", "")))
     if not old or not new:
-        raise ApiError(400, "need from and to")
+        raise ApiError(400, "Please enter a name")
     con = h.db()
     with con:
         row = con.execute("SELECT id FROM tags WHERE name=?", (old,)).fetchone()

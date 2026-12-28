@@ -80,12 +80,11 @@ try { var t = JSON.parse(localStorage.getItem("vidshelf.theme")); if (t) documen
     <section id="tabTags">
       <div class="side-head">
         <span>Tags</span>
-        <button id="manageTags" class="link-btn">Edit</button>
       </div>
       <input id="tagFilter" class="tag-filter" placeholder="Filter tags…" autocomplete="off">
       <button class="tagrow special" id="untaggedBtn"><span class="tname">Untagged</span><span class="count" id="untaggedCount"></span></button>
       <ul id="tagList"></ul>
-      <p class="side-hint">Click a tag to filter. Shift-click to exclude.</p>
+      <p class="side-hint">Click a tag to filter, Shift-click to exclude. Right-click or ⋯ to rename or delete it.</p>
     </section>
     <section id="tabFolders" hidden>
       <div class="side-head">
@@ -237,6 +236,7 @@ try { var t = JSON.parse(localStorage.getItem("vidshelf.theme")); if (t) documen
   <form id="renameForm">
     <h2 id="renameTitle">Rename</h2>
     <label>New name<span class="name-row"><input name="name" autocomplete="off" spellcheck="false" maxlength="240" required><span id="renameExt"></span></span></label>
+    <p id="renameHint" class="up-hint" hidden></p>
     <p id="renameErr" class="login-err" role="alert" hidden></p>
     <div class="login-actions"><button type="button" class="btn" data-close>Cancel</button><button class="btn accent">Rename</button></div>
   </form>
@@ -244,7 +244,7 @@ try { var t = JSON.parse(localStorage.getItem("vidshelf.theme")); if (t) documen
 <dialog id="deleteDialog" class="login-card file-card">
   <h2 id="deleteTitle"></h2>
   <ul id="deleteList" class="delete-list"></ul>
-  <p>The files are deleted from your server for good. This can't be undone.</p>
+  <p id="deleteText">The files are deleted from your server for good. This can't be undone.</p>
   <div class="login-actions"><button class="btn" data-close autofocus>Cancel</button><button id="deleteGo" class="btn danger-fill">Delete</button></div>
 </dialog>
 <div id="marquee" hidden></div>
