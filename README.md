@@ -5,6 +5,7 @@ A small self-hosted web app for a folder full of random videos. Point it at one 
 - a **thumbnail grid** with hover-scrub previews (move the mouse across a thumbnail to skim through the video)
 - **in-browser playback**. MP4/WebM/MKV/MOV play directly. AVI, WMV, FLV, MPEG-2, XviD, AC3/DTS audio and other formats are **converted live** with ffmpeg
 - **folders**: the *Folders* tab in the sidebar lists every folder it found, as a tree with video counts. Untick a folder to hide its videos (and its subfolders) from the grid, search, tags and *Surprise me*; click a folder name to browse only that folder
+- **uploads** from the browser into any of your folders, with progress and automatic resume after a dropped connection
 - **login page** with your own username and password
 - **tags**: add them in the player or tag many videos at once, then filter, rename, merge or delete them in the sidebar
 - **search** across file names, folders and tags, with a few operators (see below)
@@ -12,7 +13,7 @@ A small self-hosted web app for a folder full of random videos. Point it at one 
 - watch counts, a "not watched yet" dot, sorting (newest, name, length, size, most watched, shuffle…)
 - automatic rescans. Tags **survive renames and moves** because files are matched by a content fingerprint
 
-Your video folders are **only read, never modified**. Everything VidShelf creates (an SQLite database plus thumbnails) goes into its data folder.
+VidShelf **never changes or deletes your existing videos**. It only writes to your video folders when you upload something. Everything else it creates (an SQLite database plus thumbnails) goes into its data folder.
 
 No libraries to install: it only needs Python 3.9+ and ffmpeg.
 
@@ -92,6 +93,14 @@ docker compose exec vidshelf python3 /app/vidshelf.py --reset-login
 ```
 
 If you set `VIDSHELF_PASSWORD`, there is no setup page: you log in with that password and the username from `VIDSHELF_USER` (default `admin`).
+
+## Uploading
+
+Click **Upload** or drop videos anywhere on the page, choose a folder (and a new subfolder in it, if you like) and start. You can keep browsing meanwhile, as long as the tab stays open. If a file with that name already exists, the new one is saved as `name (1).mp4`.
+
+VidShelf needs write access to the folder. With Docker, the video folder line in `docker-compose.yml` must not end in `:ro`. Add `:ro` if you want to block uploads. New files get the same owner as the folder they're in.
+
+Videos are sent in pieces of 8 MB. Behind nginx, allow that with `client_max_body_size 10m;`.
 
 ## Search syntax
 

@@ -636,9 +636,194 @@ acct.form.addEventListener("submit", async (e) => {
   } catch (err) { fail(err.message); }
 });
 
+// ---------- upload ----------
+const up = {
+  btn: $("#uploadBtn"), label: $("#uploadLabel"), dlg: $("#uploadDialog"), folder: $("#upFolder"), sub: $("#upSub"),
+  files: $("#upFiles"), drop: $("#upDrop"), list: $("#upList"), start: $("#upStart"), clear: $("#upClear"),
+  form: $("#upForm"), note: $("#upReadonly"), hint: $("#upHint"),
+  jobs: [], running: false, ready: false, exts: [],
+};
+const CHUNK = 8 * 1024 * 1024;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function openUpload(files) {
+  if (!up.dlg.open) up.dlg.showModal();
+  await loadUploadFolders();
+  if (files) addFiles(files);
+}
+async function loadUploadFolders() {
+  let res;
+  try { res = await api("/api/uploads/folders"); } catch (e) { return toast(e.message); }
+  const rel = currentFolderTok();
+  const want = [up.ready && up.folder.value, rel && (res.folders.find((f) => f.rel === rel) || {}).path, store.get("uploadFolder", "")]
+    .find((p) => p && res.folders.some((f) => f.path === p));
+  up.folder.innerHTML = res.folders.map((f) => `<option value="${esc(f.path)}">${esc(f.label)}${f.hidden ? " (hidden)" : ""}</option>`).join("");
+  if (want) up.folder.value = want;
+  up.exts = res.extensions;
+  up.files.accept = "video/*," + res.extensions.join(",");
+  up.ready = res.folders.length > 0;
+  up.form.hidden = !up.ready;
+  up.note.hidden = up.ready;
+  up.note.innerHTML = `<b>VidShelf can't write to your video folders.</b><p>With Docker, open <code>docker-compose.yml</code>, remove <code>:ro</code> from the end of the video folder line, then run <code>docker compose up -d</code>.</p><p>Without Docker, give the user that runs VidShelf write permission for the folder.</p>`;
+  renderUpload();
+}
+function addFiles(files) {
+  if (!up.ready) return;
+  const bad = [];
+  for (const f of files) {
+    const ext = (f.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
+    if (!up.exts.includes(ext) || !f.size) { bad.push(f.name); continue; }
+    if (up.jobs.some((j) => j.state === "new" && j.file.name === f.name && j.file.size === f.size)) continue;
+    up.jobs.push({ file: f, state: "new", sent: 0, msg: "" });
+  }
+  if (bad.length) toast(`Skipped, not a video: ${bad.slice(0, 3).join(", ")}${bad.length > 3 ? ` and ${bad.length - 3} more` : ""}`, 5000);
+  renderUpload();
+}
+function renderUpload() {
+  up.list.innerHTML = up.jobs.map((j, i) => `<li class="${j.state}" data-i="${i}">
+      <div class="up-row"><span class="up-name" title="${esc(j.file.name)}">${esc(j.file.name)}</span><span class="up-stat"></span>
+      ${j.state === "error" ? '<button class="link-btn" data-act="retry">Retry</button>' : ""}
+      ${j.state === "done" ? "" : `<button class="link-btn" data-act="remove" title="${j.state === "active" ? "Cancel" : "Remove"}" aria-label="${j.state === "active" ? "Cancel" : "Remove"}">✕</button>`}</div>
+      <div class="up-bar"><i></i></div></li>`).join("");
+  up.jobs.forEach(paintJob);
+  const fresh = up.jobs.filter((j) => j.state === "new").length;
+  up.start.disabled = !fresh;
+  up.start.hidden = !up.ready;
+  up.start.textContent = fresh ? `Upload ${fresh} video${fresh === 1 ? "" : "s"}` : "Upload";
+  up.clear.hidden = !up.jobs.some((j) => j.state === "done");
+  up.hint.hidden = !up.running;
+}
+function paintJob(j) {
+  const li = up.list.children[up.jobs.indexOf(j)]; if (!li) return;
+  const pct = Math.floor((j.sent / j.file.size) * 100);
+  li.querySelector("i").style.width = (j.state === "done" ? 100 : pct) + "%";
+  li.querySelector(".up-stat").textContent = {
+    new: fmtSize(j.file.size), queued: "Waiting", active: j.msg || `${pct}% of ${fmtSize(j.file.size)}`, done: j.msg || "Done", error: j.msg,
+  }[j.state];
+  const act = up.jobs.filter((x) => x.state === "active" || x.state === "queued");
+  if (up.running && act.length) {
+    const batch = up.jobs.filter((x) => x.batch === up.batch && x.state !== "error");
+    const tot = batch.reduce((s, x) => s + x.file.size, 0), sent = batch.reduce((s, x) => s + (x.state === "done" ? x.file.size : x.sent), 0);
+    up.label.textContent = `Uploading ${Math.floor((sent / tot) * 100)}%`;
+  } else up.label.textContent = "Upload";
+  up.btn.classList.toggle("busy", up.running);
+}
+function sendChunk(j, offset) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    j.xhr = x;
+    x.open("POST", `/api/uploads/${j.id}/data?offset=${offset}`);
+    x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.upload.onprogress = (e) => { j.sent = offset + e.loaded; j.msg = ""; paintJob(j); };
+    x.onload = () => {
+      let d = {}; try { d = JSON.parse(x.responseText); } catch (_) { /* proxy error page */ }
+      if (x.status === 200) return resolve(d);
+      const err = new Error(d.error || (x.status === 413 ? "Your reverse proxy rejects uploads this large (raise its body size limit)" : `Server error ${x.status}`));
+      err.fatal = ![401, 409, 502, 503, 504].includes(x.status);
+      reject(err);
+    };
+    x.onerror = x.onabort = () => reject(new Error("Connection lost"));
+    x.send(j.file.slice(offset, offset + CHUNK));
+  });
+}
+async function runJob(j) {
+  const start = await api("/api/uploads", { method: "POST", body: { folder: j.folder, subfolder: j.sub, name: j.file.name, size: j.file.size, mtime: j.file.lastModified / 1000 } });
+  j.id = start.id;
+  let pos = 0, tries = 0;
+  while (!j.cancelled) {
+    try {
+      const r = await sendChunk(j, pos);
+      tries = 0; pos = j.sent = r.received;
+      if (r.done) return r.done;
+      paintJob(j);
+    } catch (e) {
+      if (j.cancelled) break;
+      if (e.fatal || ++tries > 8) throw e;
+      j.msg = "Connection lost, retrying…"; paintJob(j);
+      await sleep(Math.min(15000, 500 * 2 ** tries));
+      // Ask how much really arrived and carry on from there.
+      const r = await fetch(`/api/uploads/${j.id}`).catch(() => null);
+      if (r && r.ok) { const d = await r.json(); if (d.done) return d.done; pos = j.sent = d.received; }
+      else if (r && (r.status === 404 || r.status === 401)) throw new Error(r.status === 401 ? "You were logged out" : "The server restarted, please retry");
+    }
+  }
+  return null;
+}
+async function runUploads() {
+  if (up.running) return;
+  up.running = true; up.batch = (up.batch || 0) + 1;
+  let ok = 0, hiddenTo = false, j;
+  while ((j = up.jobs.find((x) => x.state === "queued"))) {
+    up.jobs.forEach((x) => { if (x.state === "queued") x.batch = up.batch; });
+    j.state = "active"; renderUpload();
+    try {
+      const done = await runJob(j);
+      if (done) {
+        ok++; j.state = "done"; hiddenTo = hiddenTo || j.hidden;
+        j.msg = done.name === j.file.name ? "Done" : `Saved as ${done.name}`;
+      }
+    } catch (e) {
+      if (!j.cancelled) { j.state = "error"; j.sent = 0; j.msg = e.message; }
+      if (j.id) fetch(`/api/uploads/${j.id}`, { method: "DELETE" }).catch(() => {});
+    }
+    renderUpload();
+  }
+  up.running = false; up.label.textContent = "Upload"; up.btn.classList.remove("busy");
+  renderUpload();
+  const failed = up.jobs.filter((x) => x.batch === up.batch && x.state === "error").length;
+  if (ok || failed) toast(`${ok} video${ok === 1 ? "" : "s"} uploaded${failed ? `, ${failed} failed` : ""}${hiddenTo ? ". That folder is hidden, so you won't see them in the grid" : ""}`, 5000);
+  if (ok) {
+    state.knownCount = null;
+    if (!state.cur && !state.selecting) reset();
+    loadTags(); pollStatus(); if (state.tab === "folders") loadFolders();
+    if (up.dlg.open) loadUploadFolders();
+  }
+}
+function queueJobs(jobs) {
+  jobs.forEach((j) => Object.assign(j, { state: "queued", sent: 0, msg: "", id: null, cancelled: false }));
+  renderUpload(); runUploads();
+}
+up.btn.onclick = () => openUpload();
+up.start.onclick = () => {
+  const fresh = up.jobs.filter((j) => j.state === "new");
+  const opt = up.folder.selectedOptions[0]; if (!opt || !fresh.length) return;
+  fresh.forEach((j) => Object.assign(j, { folder: opt.value, sub: up.sub.value.trim(), hidden: / \(hidden\)$/.test(opt.textContent) }));
+  store.set("uploadFolder", opt.value);
+  queueJobs(fresh);
+};
+up.files.addEventListener("change", () => { addFiles(up.files.files); up.files.value = ""; });
+up.drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); up.files.click(); } });
+up.list.addEventListener("click", (e) => {
+  const act = e.target.dataset.act; if (!act) return;
+  const j = up.jobs[+e.target.closest("li").dataset.i];
+  if (act === "retry") { queueJobs([j]); return; }
+  j.cancelled = true;
+  if (j.state === "active") { if (j.xhr) j.xhr.abort(); if (j.id) fetch(`/api/uploads/${j.id}`, { method: "DELETE" }).catch(() => {}); }
+  up.jobs.splice(up.jobs.indexOf(j), 1);
+  renderUpload();
+});
+up.clear.onclick = () => { up.jobs = up.jobs.filter((j) => j.state !== "done"); renderUpload(); };
+$("#upClose").onclick = () => up.dlg.close();
+window.addEventListener("beforeunload", (e) => { if (up.running) { e.preventDefault(); e.returnValue = ""; } });
+// drop files anywhere on the page
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+let dragDepth = 0;
+const dragUi = (on) => { $("#dropHint").hidden = !on || up.dlg.open; up.drop.classList.toggle("over", on); };
+document.addEventListener("dragenter", (e) => { if (hasFiles(e)) { dragDepth++; dragUi(true); } });
+document.addEventListener("dragleave", (e) => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; dragUi(false); } });
+document.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
+document.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); dragDepth = 0; dragUi(false);
+  if (acct.dlg.open) return;
+  const files = [...e.dataTransfer.files];
+  if (state.cur) closePlayer();
+  openUpload(files);
+});
+
 // ---------- keyboard ----------
 document.addEventListener("keydown", (e) => {
-  if (acct.dlg.open) return;
+  if (document.querySelector("dialog[open]")) return;
   const tag = (e.target.tagName || "").toLowerCase();
   const typing = tag === "input" || tag === "textarea" || tag === "select";
   if (e.key === "Escape") {

@@ -10,8 +10,9 @@ services:
     ports:
       - "8642:8642"
     volumes:
-      # Your videos, mounted read-only. Change the left side to your folder.
-      - /srv/videos:/media:ro
+      # Your videos. Change the left side to your folder.
+      # Add :ro at the end to make it read-only, which turns uploads off.
+      - /srv/videos:/media
       # Database + thumbnails live here.
       - ./vidshelf-data:/data
     environment:
@@ -22,6 +23,6 @@ services:
       VIDSHELF_RESCAN_MINUTES: "30"
       VIDSHELF_WORKERS: "2"
     # Several folders? Mount each one and list them separated by ':'
-    #   - /mnt/a:/media/a:ro
-    #   - /mnt/b:/media/b:ro
+    #   - /mnt/a:/media/a
+    #   - /mnt/b:/media/b
     # and set VIDSHELF_MEDIA: "/media/a:/media/b"

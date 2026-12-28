@@ -7,12 +7,14 @@ Requirements: Python 3.9+ and ffmpeg/ffprobe. No third-party Python packages.
 
     python3 vidshelf.py --media /path/to/videos --data ./vidshelf-data
 
-The media folders are only ever read, never written to. Everything VidShelf
+Existing videos are never changed or deleted. The media folders are only written
+to when you upload something through the web page. Everything else VidShelf
 creates (database, thumbnails) lives in the --data folder.
 """
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -32,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -415,6 +417,7 @@ class Library:
         self.inflight: set = set()
         self.inflight_lock = threading.Lock()
         self.wake = threading.Event()
+        self.scan_again = False
 
     # -- scanning -------------------------------------------------------
     def walk(self):
@@ -425,6 +428,15 @@ class Library:
             for dirpath, dirnames, filenames in os.walk(root, onerror=onerror, followlinks=CFG.follow_symlinks):
                 dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS]
                 for fn in filenames:
+                    if fn.startswith(PART_PREFIX) and fn.endswith(PART_SUFFIX):
+                        # Left over from an upload that was never finished.
+                        p = os.path.join(dirpath, fn)
+                        try:
+                            if os.stat(p).st_mtime < time.time() - 2 * UPLOAD_KEEP:
+                                os.remove(p)
+                        except OSError:
+                            pass
+                        continue
                     if fn.startswith("."):
                         continue
                     if os.path.splitext(fn)[1].lower() not in VIDEO_EXTS:
@@ -454,7 +466,37 @@ class Library:
             self.last_scan_secs = round(self.last_scan - t0, 1)
             self.scan_lock.release()
         self.enqueue_pending()
+        if self.scan_again:
+            self.scan_again = False
+            return self.scan()
         return True
+
+    def index_file(self, path, root):
+        """Add one finished upload right away. Returns its id, or None if a running scan will pick it up."""
+        if not self.scan_lock.acquire(timeout=2):
+            self.scan_again = True
+            if not self.scan_lock.acquire(blocking=False):
+                return None
+        try:
+            st = os.stat(path)
+            con = connect()
+            try:
+                with con:
+                    con.execute("INSERT OR IGNORE INTO videos(path, root, rel, name, size, mtime, fp, added) "
+                                "VALUES(?,?,?,?,?,?,?,?)",
+                                (path, root, os.path.relpath(path, root), os.path.basename(path), st.st_size,
+                                 st.st_mtime, fingerprint(path, st.st_size), time.time()))
+                    # A file of that name was here before and got deleted: start over with the new content.
+                    con.execute("UPDATE videos SET missing=0, state=0, size=?, mtime=?, fp=?, added=? "
+                                "WHERE path=? AND missing=1",
+                                (st.st_size, st.st_mtime, fingerprint(path, st.st_size), time.time(), path))
+                vid = con.execute("SELECT id FROM videos WHERE path=?", (path,)).fetchone()[0]
+            finally:
+                con.close()
+        finally:
+            self.scan_lock.release()
+        self.enqueue_pending()
+        return vid
 
     def _scan(self):
         found = self.walk()
@@ -763,14 +805,25 @@ class Handler(BaseHTTPRequestHandler):
         return CFG.no_login or session_valid(self.db(), self.cookie(SESSION_COOKIE))
 
     def dispatch(self, method):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 1_000_000:
-            self.send_error(413)
-            return
-        self.body = self.rfile.read(n) if n else b""
         parts = urllib.parse.urlsplit(self.path)
         self.query = urllib.parse.parse_qs(parts.query)
         path = urllib.parse.unquote(parts.path)
+        try:
+            n = max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            self.send_error(400)
+            return
+        self.length = n
+        self.body = b""
+        if method == "POST" and UPLOAD_CHUNK_RX.fullmatch(path):
+            # The handler streams this body to disk itself. Until it has read all
+            # of it, the connection can't be reused.
+            self.close_connection = True
+        elif n > 1_000_000:
+            self.send_error(413)
+            return
+        elif n:
+            self.body = self.rfile.read(n)
         self.con = None
         try:
             if (method, path) not in PUBLIC and not self.authorized():
@@ -904,6 +957,7 @@ PUBLIC = {
 
 
 def _credentials(h):
+    """JSON body, refusing anything another website could submit as a plain form."""
     # Requiring JSON means other websites can't submit these forms for you (CSRF).
     if h.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
         raise ApiError(415, "expected application/json")
@@ -1088,6 +1142,267 @@ def r_stream(h, vid):
         proc.kill()
         proc.wait()
         log.debug("transcode end %s", row["rel"])
+
+
+# -- uploads --------------------------------------------------------------
+#
+# start -> any number of chunks -> done. Data goes to a hidden .part file in the
+# target folder and only gets its real name once complete, so a half-finished
+# upload never shows up as a video. If the connection drops, the browser asks
+# how much arrived and continues from there.
+
+UPLOAD_CHUNK_RX = re.compile(r"/api/uploads/([A-Za-z0-9_-]+)/data")
+UPLOAD_MAX_CHUNK = 32 * 1024 * 1024
+UPLOAD_KEEP = 24 * 3600
+PART_PREFIX, PART_SUFFIX = ".vidshelf-upload-", ".part"
+UPLOADS: dict = {}
+UPLOADS_LOCK = threading.Lock()
+
+
+class Upload:
+    def __init__(self, uid, folder, root, name, size, mtime):
+        self.id, self.folder, self.root, self.name = uid, folder, root, name
+        self.size, self.mtime = size, mtime
+        self.part = os.path.join(folder, PART_PREFIX + uid + PART_SUFFIX)
+        self.received = 0
+        self.touched = time.time()
+        self.done = None
+        self.lock = threading.Lock()
+
+    def info(self):
+        return {"id": self.id, "received": self.received, "size": self.size, "done": self.done}
+
+
+def _disk_error(e: OSError) -> ApiError:
+    if e.errno in (errno.ENOSPC, errno.EDQUOT):
+        return ApiError(507, "The disk on the server is full")
+    if e.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+        return ApiError(403, "VidShelf isn't allowed to write to that folder")
+    if e.errno == errno.ENAMETOOLONG:
+        return ApiError(400, "That name is too long")
+    return ApiError(500, f"Could not write the file: {e.strerror or e}")
+
+
+def _match_owner(path, parent):
+    """In Docker we run as root: give new files to whoever owns the folder."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            st = os.stat(parent)
+            os.chown(path, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+
+
+def _clean_name(name) -> str:
+    name = re.sub(r"[\x00-\x1f\x7f]", "", str(name or "")).replace("\\", "/").rsplit("/", 1)[-1]
+    name = name.encode("utf-8", "ignore").decode().strip().lstrip(".").strip()
+    return name
+
+
+def _upload_dirs():
+    """(path, root) of every folder below the media roots, in tree order."""
+    for root in CFG.roots:
+        for dirpath, dirnames, _ in os.walk(root, followlinks=CFG.follow_symlinks):
+            dirnames[:] = sorted((d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS),
+                                 key=str.lower)
+            yield dirpath, root
+
+
+def _upload_target(folder):
+    """Check a folder sent by the browser. Returns (folder, root)."""
+    if not isinstance(folder, str) or "\0" in folder:
+        raise ApiError(400, "Choose a folder")
+    folder = os.path.normpath(folder)
+    _check_in_roots(folder)
+    root = max((r for r in CFG.roots if folder == r or folder.startswith(r.rstrip(os.sep) + os.sep)), key=len)
+    rel = os.path.relpath(folder, root)
+    if rel != "." and any(p.startswith(".") or p in SKIP_DIRS for p in rel.split(os.sep)):
+        raise ApiError(400, "VidShelf doesn't show videos from that folder")
+    if not CFG.follow_symlinks and os.path.realpath(folder) != os.path.normpath(
+            os.path.join(os.path.realpath(root), rel)):
+        raise ApiError(403, "That folder is a link to somewhere else")
+    if not os.path.isdir(folder):
+        raise ApiError(404, "That folder doesn't exist any more")
+    return folder, root
+
+
+def _drop_upload(up):
+    with UPLOADS_LOCK:
+        UPLOADS.pop(up.id, None)
+    if not up.done:
+        try:
+            os.remove(up.part)
+        except OSError:
+            pass
+
+
+def _purge_uploads():
+    """Forget abandoned uploads, including .part files left by an earlier run."""
+    old = time.time() - UPLOAD_KEEP
+    with UPLOADS_LOCK:
+        stale = [u for u in UPLOADS.values() if u.touched < old]
+    for u in stale:
+        with u.lock:
+            _drop_upload(u)
+
+
+def _get_upload(uid) -> Upload:
+    with UPLOADS_LOCK:
+        up = UPLOADS.get(uid)
+    if not up:
+        raise ApiError(404, "This upload is no longer known to the server. Please start it again.")
+    return up
+
+
+def _finish_upload(up):
+    """Move the .part file to its real name without ever replacing an existing file."""
+    if up.mtime:
+        try:
+            os.utime(up.part, (up.mtime, up.mtime))
+        except (OSError, OverflowError):
+            pass
+    stem, ext = os.path.splitext(up.name)
+    n = 0
+    while True:
+        name = f"{stem} ({n}){ext}" if n else up.name
+        final = os.path.join(up.folder, name)
+        try:
+            os.close(os.open(final, os.O_CREAT | os.O_EXCL | os.O_WRONLY))  # reserve the name
+            break
+        except FileExistsError:
+            n += 1
+    try:
+        os.replace(up.part, final)
+    except OSError:
+        os.remove(final)
+        raise
+    _match_owner(final, up.folder)
+    vid = LIB.index_file(final, up.root)
+    up.done = {"id": vid, "name": name}
+    log.info("uploaded %s", final)
+
+
+@route("GET", r"/api/uploads/folders")
+def r_upload_folders(h):
+    hidden = hidden_folders()
+    out, readonly = [], 0
+    for p, root in _upload_dirs():
+        if not os.access(p, os.W_OK | os.X_OK):
+            readonly += 1
+            continue
+        rel = os.path.relpath(p, root)
+        rel = "" if rel == "." else rel
+        base = os.path.basename(root.rstrip(os.sep)) or root
+        out.append({"path": p, "rel": rel, "label": f"{base}/{rel}" if rel else base,
+                    "hidden": any(p == x or p.startswith(x.rstrip(os.sep) + os.sep) for x in hidden)})
+        if len(out) >= 5000:
+            break
+    h.send_json({"folders": out, "readonly": readonly, "extensions": sorted(VIDEO_EXTS)})
+
+
+@route("POST", r"/api/uploads")
+def r_upload_start(h):
+    body = _credentials(h)
+    _purge_uploads()
+    folder, root = _upload_target(body.get("folder"))
+    name = _clean_name(body.get("name"))
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in VIDEO_EXTS:
+        raise ApiError(400, "That's not a video format VidShelf knows")
+    if len(name.encode()) > 240:
+        cut = name[:-len(ext)].encode()[:240 - len(ext)].decode("utf-8", "ignore").rstrip()
+        name = cut + name[-len(ext):]
+    try:
+        size = int(body.get("size"))
+        mtime = float(body.get("mtime") or 0)
+    except (TypeError, ValueError):
+        raise ApiError(400, "bad size")
+    if size <= 0:
+        raise ApiError(400, "The file is empty")
+    sub = str(body.get("subfolder") or "").strip()
+    if sub:
+        clean = _clean_name(sub)
+        if clean != sub or clean in SKIP_DIRS:
+            raise ApiError(400, "The new folder's name can't contain / or \\ or start with a dot")
+    try:
+        if shutil.disk_usage(folder).free < size + 50 * 1024 * 1024:
+            raise ApiError(507, "Not enough free space on the server for this file")
+        if sub:
+            parent, folder = folder, os.path.join(folder, sub)
+            try:
+                os.mkdir(folder)
+                _match_owner(folder, parent)
+            except FileExistsError:
+                pass
+            folder, root = _upload_target(folder)
+        up = Upload(secrets.token_urlsafe(16), folder, root, name, size, mtime if mtime > 0 else 0)
+        os.close(os.open(up.part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664))
+    except OSError as e:
+        raise _disk_error(e)
+    with UPLOADS_LOCK:
+        UPLOADS[up.id] = up
+    h.send_json(up.info())
+
+
+@route("GET", r"/api/uploads/([A-Za-z0-9_-]+)")
+def r_upload_info(h, uid):
+    h.send_json(_get_upload(uid).info())
+
+
+@route("DELETE", r"/api/uploads/([A-Za-z0-9_-]+)")
+def r_upload_cancel(h, uid):
+    up = _get_upload(uid)
+    with up.lock:
+        _drop_upload(up)
+    h.send_json({"ok": True})
+
+
+@route("POST", UPLOAD_CHUNK_RX.pattern)
+def r_upload_data(h, uid):
+    up = _get_upload(uid)
+    if h.length > UPLOAD_MAX_CHUNK:
+        raise ApiError(413, "chunk too large")
+    try:
+        offset = int(h.arg("offset", ""))
+    except ValueError:
+        raise ApiError(400, "bad offset")
+    if not up.lock.acquire(timeout=20):
+        raise ApiError(409, "still busy with the previous part")
+    try:
+        with UPLOADS_LOCK:
+            if up.id not in UPLOADS:
+                raise ApiError(404, "This upload was cancelled")
+        if up.done:
+            return h.send_json(up.info())
+        if offset != up.received or offset + h.length > up.size:
+            raise ApiError(409, "unexpected position")
+        left = h.length
+        try:
+            with open(up.part, "r+b", buffering=0) as f:
+                f.seek(offset)
+                while left:
+                    try:
+                        data = h.rfile.read1(min(left, 1 << 20))
+                    except OSError:
+                        data = b""
+                    if not data:   # connection dropped: keep what we have
+                        up.touched = time.time()
+                        return
+                    view = memoryview(data)
+                    while view:
+                        n = f.write(view)
+                        view = view[n:]
+                        up.received += n
+                    left -= len(data)
+            h.close_connection = h.headers.get("Connection", "").lower() == "close"
+            up.touched = time.time()
+            if up.received == up.size:
+                _finish_upload(up)
+        except OSError as e:
+            raise _disk_error(e)
+        h.send_json(up.info())
+    finally:
+        up.lock.release()
 
 
 # -- API ------------------------------------------------------------------

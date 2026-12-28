@@ -47,6 +47,10 @@
       <svg viewBox="0 0 24 24" width="16" height="16"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span>Surprise me</span>
     </button>
+    <button id="uploadBtn" class="btn" title="Upload videos (or drop them anywhere on the page)">
+      <svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 16V4M7 9l5-5 5 5M4 20h16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span id="uploadLabel">Upload</span>
+    </button>
     <button id="selectBtn" class="btn" title="Select several videos to tag at once">Select</button>
     <input id="sizeSlider" type="range" min="150" max="440" step="10" title="Thumbnail size">
     <button id="rescanBtn" class="icon-btn" title="Rescan folders">
@@ -152,6 +156,26 @@
   </div>
 </div>
 
+<dialog id="uploadDialog" class="login-card upload-card">
+  <h2>Upload videos</h2>
+  <div id="upReadonly" class="up-note" hidden></div>
+  <div id="upForm">
+    <label>Folder<select id="upFolder"></select></label>
+    <label>New subfolder in it (optional)<input id="upSub" maxlength="100" autocomplete="off" placeholder="e.g. Summer 2026"></label>
+    <label id="upDrop" class="up-drop" tabindex="0">
+      <input id="upFiles" type="file" multiple hidden>
+      <span><b>Choose videos</b> or drop them here</span>
+    </label>
+  </div>
+  <ul id="upList" class="up-list"></ul>
+  <p id="upHint" class="up-hint" hidden>You can close this window and keep browsing. Just keep this tab open.</p>
+  <div class="login-actions">
+    <button id="upClear" class="btn" hidden>Clear finished</button>
+    <button id="upClose" class="btn">Close</button>
+    <button id="upStart" class="btn accent" disabled>Upload</button>
+  </div>
+</dialog>
+<div id="dropHint" class="drop-hint" hidden>Drop videos to upload</div>
 <dialog id="accountDialog" class="login-card">
   <form id="accountForm">
     <h2>Change login</h2>
