@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {

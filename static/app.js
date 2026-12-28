@@ -763,7 +763,7 @@ $("#filterClear").onclick = () => setQuery(tokens(state.q).filter((t) => !GROUPS
 
 // ---------- upload ----------
 const up = {
-  btn: $("#uploadBtn"), label: $("#uploadLabel"), dlg: $("#uploadDialog"), folder: $("#upFolder"), sub: $("#upSub"),
+  btn: $("#uploadBtn"), dlg: $("#uploadDialog"), folder: $("#upFolder"), sub: $("#upSub"),
   files: $("#upFiles"), drop: $("#upDrop"), list: $("#upList"), start: $("#upStart"), clear: $("#upClear"),
   form: $("#upForm"), note: $("#upReadonly"), hint: $("#upHint"),
   jobs: [], running: false, ready: false, exts: [],
@@ -773,6 +773,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function openUpload(files) {
   if (!up.dlg.open) up.dlg.showModal();
+  setMiniResult(null);
   await loadUploadFolders();
   if (files) addFiles(files);
 }
@@ -813,10 +814,12 @@ function renderUpload() {
   up.jobs.forEach(paintJob);
   const fresh = up.jobs.filter((j) => j.state === "new").length;
   up.start.disabled = !fresh;
-  up.start.hidden = !up.ready;
+  up.start.hidden = !up.ready || (up.running && !fresh);
   up.start.textContent = fresh ? `Upload ${fresh} video${fresh === 1 ? "" : "s"}` : "Upload";
   up.clear.hidden = !up.jobs.some((j) => j.state === "done");
   up.hint.hidden = !up.running;
+  $("#upClose").textContent = up.running ? "Continue in background" : "Close";
+  paintMini();
 }
 function paintJob(j) {
   const li = up.list.children[up.jobs.indexOf(j)]; if (!li) return;
@@ -825,14 +828,44 @@ function paintJob(j) {
   li.querySelector(".up-stat").textContent = {
     new: fmtSize(j.file.size), queued: "Waiting", active: j.msg || `${pct}% of ${fmtSize(j.file.size)}`, done: j.msg || "Done", error: j.msg,
   }[j.state];
-  const act = up.jobs.filter((x) => x.state === "active" || x.state === "queued");
-  if (up.running && act.length) {
-    const batch = up.jobs.filter((x) => x.batch === up.batch && x.state !== "error");
-    const tot = batch.reduce((s, x) => s + x.file.size, 0), sent = batch.reduce((s, x) => s + (x.state === "done" ? x.file.size : x.sent), 0);
-    up.label.textContent = `Uploading ${Math.floor((sent / tot) * 100)}%`;
-  } else up.label.textContent = "Upload";
-  up.btn.classList.toggle("busy", up.running);
+  paintMini();
 }
+// ---- progress card at the top right, shown while the upload window is closed ----
+const mini = { box: $("#upMini"), title: $("#upMiniTitle"), pct: $("#upMiniPct"), bar: $("#upMiniBar"), sub: $("#upMiniSub"), x: $("#upMiniX"), result: null, timer: 0, marks: [] };
+function fmtLeft(s) { return s < 60 ? "less than a minute left" : s < 3600 ? `${Math.round(s / 60)} min left` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min left`; }
+function paintMini() {
+  const r = mini.result;
+  mini.box.hidden = up.dlg.open || !(up.running || r);
+  mini.box.classList.toggle("failed", !up.running && !!r && r.failed > 0);
+  mini.box.classList.toggle("finished", !up.running && !!r && !r.failed);
+  mini.x.hidden = up.running;
+  if (!up.running) {
+    if (r) { mini.title.textContent = r.title; mini.sub.textContent = r.sub; mini.pct.textContent = ""; mini.bar.style.width = "100%"; }
+    return;
+  }
+  const batch = up.jobs.filter((x) => x.batch === up.batch && x.state !== "error");
+  const j = batch.find((x) => x.state === "active"); if (!j) return;
+  const tot = batch.reduce((s, x) => s + x.file.size, 0), sent = batch.reduce((s, x) => s + (x.state === "done" ? x.file.size : x.sent), 0);
+  const pct = Math.min(99, Math.floor((sent / tot) * 100));
+  // speed over the last 10 seconds
+  const now = performance.now(), m = mini.marks;
+  if (m.length && sent < m[m.length - 1][1]) m.length = 0;
+  if (!m.length || now - m[m.length - 1][0] > 250) m.push([now, sent]);
+  while (m.length > 2 && now - m[0][0] > 10000) m.shift();
+  const secs = (now - m[0][0]) / 1000, rate = secs > 1.5 ? (sent - m[0][1]) / secs : 0;
+  mini.title.textContent = batch.length > 1 ? `Uploading ${batch.indexOf(j) + 1} of ${batch.length}` : "Uploading";
+  mini.pct.textContent = pct + "%";
+  mini.bar.style.width = pct + "%";
+  mini.sub.textContent = j.msg || (rate ? `${fmtSize(rate)}/s · ${fmtLeft((tot - sent) / rate)}` : j.file.name);
+}
+function setMiniResult(r) {
+  clearTimeout(mini.timer); mini.result = r;
+  if (r && !r.failed) mini.timer = setTimeout(() => { mini.result = null; paintMini(); }, 8000);
+  paintMini();
+}
+$("#upMiniOpen").onclick = () => openUpload();
+mini.x.onclick = () => setMiniResult(null);
+up.dlg.addEventListener("close", paintMini);
 function sendChunk(j, offset) {
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
@@ -876,7 +909,7 @@ async function runJob(j) {
 }
 async function runUploads() {
   if (up.running) return;
-  up.running = true; up.batch = (up.batch || 0) + 1;
+  up.running = true; up.batch = (up.batch || 0) + 1; mini.marks = []; setMiniResult(null);
   let ok = 0, hiddenTo = false, j;
   while ((j = up.jobs.find((x) => x.state === "queued"))) {
     up.jobs.forEach((x) => { if (x.state === "queued") x.batch = up.batch; });
@@ -893,10 +926,15 @@ async function runUploads() {
     }
     renderUpload();
   }
-  up.running = false; up.label.textContent = "Upload"; up.btn.classList.remove("busy");
+  up.running = false;
   renderUpload();
   const failed = up.jobs.filter((x) => x.batch === up.batch && x.state === "error").length;
-  if (ok || failed) toast(`${ok} video${ok === 1 ? "" : "s"} uploaded${failed ? `, ${failed} failed` : ""}${hiddenTo ? ". That folder is hidden, so you won't see them in the grid" : ""}`, 5000);
+  if (ok || failed) {
+    const title = ok ? `${ok} video${ok === 1 ? "" : "s"} uploaded${failed ? `, ${failed} failed` : ""}` : `${failed} upload${failed === 1 ? "" : "s"} failed`;
+    const sub = failed ? "Click to see what went wrong" : hiddenTo ? "That folder is hidden, so they won't show in the grid" : "";
+    if (up.dlg.open) toast(title + (hiddenTo ? ". That folder is hidden, so they won't show in the grid" : ""), 5000);
+    else setMiniResult({ title, sub, failed });
+  }
   if (ok) {
     state.knownCount = null;
     if (!state.cur && !state.selecting) reset();

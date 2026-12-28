@@ -98,7 +98,7 @@ If you set `VIDSHELF_PASSWORD`, there is no setup page: you log in with that pas
 
 ## Uploading
 
-Click **Upload** or drop videos anywhere on the page, choose a folder (and a new subfolder in it, if you like) and start. You can keep browsing meanwhile, as long as the tab stays open. If a file with that name already exists, the new one is saved as `name (1).mp4`.
+Click **Upload** or drop videos anywhere on the page, choose a folder (and a new subfolder in it, if you like) and start. Click **Continue in background** to keep browsing: a progress card at the top right shows how it's going. Keep the tab open until it's done. If a file with that name already exists, the new one is saved as `name (1).mp4`.
 
 VidShelf needs write access to the folder. With Docker, the video folder line in `docker-compose.yml` must not end in `:ro`. Add `:ro` if you want to block uploads. New files get the same owner as the folder they're in.
 

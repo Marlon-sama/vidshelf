@@ -60,7 +60,7 @@ try { var t = JSON.parse(localStorage.getItem("vidshelf.theme")); if (t) documen
     </button>
     <button id="uploadBtn" class="btn" title="Upload videos (or drop them anywhere on the page)">
       <svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 16V4M7 9l5-5 5 5M4 20h16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <span id="uploadLabel">Upload</span>
+      <span>Upload</span>
     </button>
     <button id="selectBtn" class="btn" title="Select several videos to tag at once">Select</button>
     <input id="sizeSlider" type="range" min="150" max="440" step="10" title="Thumbnail size">
@@ -192,13 +192,21 @@ try { var t = JSON.parse(localStorage.getItem("vidshelf.theme")); if (t) documen
     </label>
   </div>
   <ul id="upList" class="up-list"></ul>
-  <p id="upHint" class="up-hint" hidden>You can close this window and keep browsing. Just keep this tab open.</p>
+  <p id="upHint" class="up-hint" hidden>Uploads keep going in the background. Just keep this tab open.</p>
   <div class="login-actions">
     <button id="upClear" class="btn" hidden>Clear finished</button>
     <button id="upClose" class="btn">Close</button>
     <button id="upStart" class="btn accent" disabled>Upload</button>
   </div>
 </dialog>
+<div id="upMini" class="up-mini" hidden>
+  <button id="upMiniOpen" class="up-mini-main" title="Show uploads">
+    <span class="up-row"><b id="upMiniTitle"></b><span id="upMiniPct" class="up-stat"></span></span>
+    <span class="up-bar"><i id="upMiniBar"></i></span>
+    <span id="upMiniSub" class="up-mini-sub"></span>
+  </button>
+  <button id="upMiniX" class="icon-btn" title="Dismiss" aria-label="Dismiss" hidden>✕</button>
+</div>
 <div id="dropHint" class="drop-hint" hidden>Drop videos to upload</div>
 <dialog id="accountDialog" class="login-card">
   <form id="accountForm">
