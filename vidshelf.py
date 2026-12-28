@@ -7,8 +7,8 @@ Requirements: Python 3.9+ and ffmpeg/ffprobe. No third-party Python packages.
 
     python3 vidshelf.py --media /path/to/videos --data ./vidshelf-data
 
-Existing videos are never changed or deleted. The media folders are only written
-to when you upload something through the web page. Everything else VidShelf
+The media folders are only written to when you upload, rename or delete something
+through the web page. Everything else VidShelf
 creates (database, thumbnails) lives in the --data folder.
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -420,6 +420,16 @@ class Library:
         self.inflight_lock = threading.Lock()
         self.wake = threading.Event()
         self.scan_again = False
+        # Held while a file and its database entry change together, and while a
+        # scan writes its results, so neither sees the other half done.
+        self.files_lock = threading.Lock()
+        self.touched = {}   # paths renamed or deleted in the web page -> when
+
+    def touch(self, *paths):
+        """Tell a running scan that what it saw at these paths is out of date."""
+        now = time.time()
+        old = {p: t for p, t in self.touched.items() if t > now - 86400}
+        self.touched = {**old, **{p: now for p in paths}}
 
     # -- scanning -------------------------------------------------------
     def walk(self):
@@ -501,11 +511,15 @@ class Library:
         return vid
 
     def _scan(self):
+        started = time.time()
+
+        def stale(p):
+            return self.touched.get(p, 0) >= started
         found = self.walk()
         con = connect()
         try:
             existing = {r["path"]: r for r in con.execute("SELECT id, path, root, rel, size, mtime, missing, fp FROM videos")}
-            gone = {p: r for p, r in existing.items() if p not in found and not r["missing"]}
+            gone = {p: r for p, r in existing.items() if p not in found and not r["missing"] and not stale(p)}
             by_fp = {}
             for r in existing.values():
                 if r["fp"] and (r["missing"] or r["path"] in gone):
@@ -522,8 +536,10 @@ class Library:
 
             now = time.time()
             n_new = n_moved = n_back = 0
-            with con:
+            with self.files_lock, con:
                 for p, (root, rel, size, mtime), fp in new:
+                    if stale(p):
+                        continue
                     cand = by_fp.get(fp) if fp else None
                     name = os.path.basename(p)
                     if cand:
@@ -547,6 +563,8 @@ class Library:
                         con.execute("UPDATE videos SET missing=0 WHERE id=?", (r["id"],))
                         n_back += 1
                 for r in gone.values():
+                    if stale(r["path"]):
+                        continue
                     con.execute("UPDATE videos SET missing=1 WHERE id=?", (r["id"],))
             log.info("scan: %d files | %d new, %d changed, %d moved, %d reappeared, %d missing",
                      len(found), n_new, len(changed), n_moved, n_back, len(gone))
@@ -601,6 +619,12 @@ class Library:
         info = probe(path) or {}
         dur = info.get("duration") or 0
         ok = bool(info.get("vcodec")) and grab_frame(path, min(dur * 0.2, max(dur - 1, 0)) if dur else 3, thumb_path(vid))
+        if not ok:
+            now = con.execute("SELECT path FROM videos WHERE id=?", (vid,)).fetchone()
+            if not now:
+                return
+            if now["path"] != path:   # renamed while we were reading it
+                return self.process(con, vid)
         sprite = bool(ok and CFG.sprites and dur and dur > 2 and make_sprite(path, dur, sprite_path(vid)))
         with con:
             con.execute(
@@ -1651,6 +1675,102 @@ def r_upload_data(h, uid):
         h.send_json(up.info())
     finally:
         up.lock.release()
+
+
+# -- rename and delete ----------------------------------------------------
+
+def _file_row(con, item):
+    """The video an action is meant for. The page also sends the path it was
+    showing, so an outdated page can never hit a different file."""
+    if not isinstance(item, dict) or not str(item.get("id", "")).isdigit():
+        raise ApiError(400, "bad request")
+    row = con.execute("SELECT * FROM videos WHERE id=?", (int(item["id"]),)).fetchone()
+    if not row or row["rel"] != item.get("rel"):
+        raise ApiError(409, "This video has changed in the meantime. Reload the page and try again.")
+    _check_in_roots(row["path"])
+    return row
+
+
+@route("POST", r"/api/files/rename")
+def r_rename_file(h):
+    """Body: {id, rel, name}. name is without the extension, which always stays."""
+    body = _credentials(h)
+    con = h.db()
+    row = _file_row(con, body)
+    old, ext = row["path"], os.path.splitext(row["name"])[1]
+    want = str(body.get("name") or "").strip()
+    if ext and want.lower().endswith(ext.lower()):
+        want = want[:-len(ext)].rstrip()
+    if not want:
+        raise ApiError(400, "Please enter a name")
+    if _clean_name(want) != want:
+        raise ApiError(400, "The name can't contain / or \\ or start with a dot")
+    name = want + ext
+    if len(name.encode()) > 240:
+        raise ApiError(400, "That name is too long")
+    if name == row["name"]:
+        return h.send_json({"name": name, "rel": row["rel"]})
+    new = os.path.join(os.path.dirname(old), name)
+    if not os.path.lexists(old):
+        raise ApiError(404, "The file isn't there any more")
+    with LIB.files_lock:
+        try:
+            if name.lower() == row["name"].lower() and os.path.lexists(new) and os.path.samefile(old, new):
+                os.rename(old, new)   # only upper/lower case changes, on a disk that ignores case
+            else:
+                try:
+                    os.close(os.open(new, os.O_CREAT | os.O_EXCL | os.O_WRONLY))   # reserve the name
+                except FileExistsError:
+                    raise ApiError(409, "There's already a file with that name in this folder")
+                try:
+                    os.replace(old, new)
+                except OSError:
+                    os.remove(new)
+                    raise
+        except OSError as e:
+            raise _disk_error(e)
+        rel = os.path.join(os.path.dirname(row["rel"]), name)
+        with con:
+            con.execute("DELETE FROM videos WHERE path=? AND id<>?", (new, row["id"]))   # leftover of a file long gone
+            con.execute("UPDATE videos SET path=?, rel=?, name=? WHERE id=?", (new, rel, name, row["id"]))
+        LIB.touch(old, new)
+    log.info("renamed %s -> %s", old, new)
+    h.send_json({"name": name, "rel": rel})
+
+
+@route("POST", r"/api/files/delete")
+def r_delete_files(h):
+    """Body: {items: [{id, rel}]}. Deletes the files for good and forgets their tags."""
+    items = _credentials(h).get("items")
+    if not isinstance(items, list) or not items:
+        raise ApiError(400, "nothing to delete")
+    con = h.db()
+    deleted, errors = [], []
+    for item in items:
+        try:
+            row = _file_row(con, item)
+            with LIB.files_lock:
+                try:
+                    os.remove(row["path"])
+                except FileNotFoundError:
+                    # Could also be a disk that's offline, so keep the entry and its tags.
+                    raise ApiError(404, "The file isn't there any more")
+                except OSError as e:
+                    raise _disk_error(e)
+                with con:
+                    con.execute("DELETE FROM videos WHERE id=?", (row["id"],))
+                    drop_orphan_tags(con)
+                LIB.touch(row["path"])
+            for p in (thumb_path(row["id"]), sprite_path(row["id"])):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            log.info("deleted %s", row["path"])
+            deleted.append(row["id"])
+        except ApiError as e:
+            errors.append({"id": item.get("id") if isinstance(item, dict) else None, "error": e.msg})
+    h.send_json({"deleted": deleted, "errors": errors})
 
 
 # -- API ------------------------------------------------------------------

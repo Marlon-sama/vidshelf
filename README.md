@@ -15,7 +15,7 @@ A small self-hosted web app for a folder full of random videos. Point it at one 
 - watch counts, a "not watched yet" dot, sorting (newest, name, length, size, most watched, shuffle…)
 - automatic rescans. Tags **survive renames and moves** because files are matched by a content fingerprint
 
-VidShelf **never changes or deletes your existing videos**. It only writes to your video folders when you upload something. Everything else it creates (an SQLite database plus thumbnails) goes into its data folder.
+VidShelf only touches your video files when you **upload, rename or delete** something yourself. Mount a folder with `:ro` to rule that out completely. Everything else it creates (an SQLite database plus thumbnails) goes into its data folder.
 
 No libraries to install: it only needs Python 3.9+ and ffmpeg.
 
@@ -136,7 +136,11 @@ The **Filters** button in the search box writes these for you. Commas mean "any 
 
 **Keyboard:** `/` search · `r` random · in the player: `←`/`→` ±10 s (Shift for ±60 s), `space` play/pause, `n`/`p` next/previous, `t` add tag, `f` fullscreen, `m` mute, `Esc` close.
 
-**Right-click** a video (or long-press on a phone) to play, download, copy a link, tag, mark as watched or jump to its folder. With several videos selected, the menu applies to all of them. The video in the player has its own menu. Shift + right-click opens the browser's normal menu.
+**Right-click** a video (or long-press on a phone) to play, download, copy a link, tag, mark as watched, rename, delete or jump to its folder. With several videos selected, the menu applies to all of them. The video in the player has its own menu. Shift + right-click opens the browser's normal menu.
+
+**Selecting:** drag a box across the grid with the mouse, or use **Select** and Shift-click. Ctrl/⌘ while dragging adds to the selection. `Delete` deletes the selected videos, `F2` renames a single one, `Esc` clears the selection.
+
+**Renaming** keeps the file extension and the tags, and never overwrites another file. **Deleting** asks first, then removes the file from the disk for good: there is no trash folder.
 
 **Tagging many at once:** click **Select** (or Ctrl/⌘-click a thumbnail), Shift-click to select a range, type tags in the bar at the bottom and click **Add tag**.
 

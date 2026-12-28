@@ -253,6 +253,20 @@ dialog::backdrop { background: rgba(5,6,8,.7); }
 .ctx-head { padding: 5px 10px 7px; color: var(--muted); font-size: 12px; }
 @media (pointer: coarse) { .ctx-menu button { padding: 11px 12px; } }
 
+/* ---------- drag-select, rename, delete ---------- */
+#marquee { position: fixed; z-index: 18; border: 1px solid var(--sel); background: color-mix(in srgb, var(--sel) 18%, transparent); border-radius: 3px; pointer-events: none; }
+body.marquee, body.marquee * { user-select: none; -webkit-user-select: none; cursor: default !important; }
+.ctx-menu .danger, .btn.danger, .link-btn.danger { color: var(--red); }
+.ctx-menu .danger:hover, .ctx-menu .danger:focus-visible, .btn.danger-fill { background: #c93434; border-color: #c93434; color: #fff; }
+.btn.danger-fill { font-weight: 600; }
+.file-card { max-width: 480px; }
+.file-card p { margin: 14px 0 0; }
+.file-card .login-actions { margin-top: 20px; }
+.name-row { display: flex; align-items: center; gap: 8px; }
+.name-row input { flex: 1; min-width: 0; }
+.delete-list { max-height: 200px; margin: 14px 0 0; padding: 10px 12px; overflow-y: auto; list-style: none; background: var(--panel2); border-radius: 8px; font-size: 13px; }
+.delete-list li { padding: 2px 0; word-break: break-word; }
+
 /* ---------- theme picker ---------- */
 .theme-card { max-width: 620px; max-height: min(90vh, 760px); overflow-y: auto; }
 .theme-card h3 { margin: 18px 0 9px; font-size: 13px; color: var(--muted); }

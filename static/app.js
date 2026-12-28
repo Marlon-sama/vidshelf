@@ -183,6 +183,7 @@ els.grid.addEventListener("click", (e) => {
 });
 // hover scrub through sprite
 els.grid.addEventListener("mousemove", (e) => {
+  if (document.body.classList.contains("marquee")) return;
   const thumb = e.target.closest(".thumb"); if (!thumb) return;
   const card = thumb.parentElement; const v = state.byId.get(+card.dataset.id);
   if (!v || !v.sprite) return;
@@ -690,6 +691,8 @@ function cardMenu(v) {
       { label: "Mark as not watched", run: () => setWatched(list, false) },
       "-",
       { label: "Clear selection", run: () => setSelecting(false) },
+      "-",
+      { label: `Delete ${n} videos…`, danger: true, run: () => askDelete(list) },
     ];
   }
   const folder = folderOf(v);
@@ -705,6 +708,9 @@ function cardMenu(v) {
     { label: state.selected.has(v.id) ? "Deselect" : "Select", run: () => { if (!state.selecting) setSelecting(true); toggleSelect(v.id); state.lastClicked = v.id; } },
     folder && "-",
     folder && { label: "Show this folder", run: () => setQuery(`folder:${quoteTok(folder)}`) },
+    "-",
+    { label: "Rename…", run: () => askRename(v) },
+    { label: "Delete…", danger: true, run: () => askDelete([v]) },
   ].filter(Boolean);
 }
 function playerMenu(v) {
@@ -717,12 +723,15 @@ function playerMenu(v) {
     { label: "Download", run: () => download([v]) },
     { label: "Copy link", run: () => copyText(videoLink(v)) },
     { label: "Use frame as thumbnail", run: () => $("#pThumb").click() },
+    "-",
+    { label: "Rename…", run: () => askRename(v) },
+    { label: "Delete…", danger: true, run: () => askDelete([v]) },
   ].filter(Boolean);
 }
 function openMenu(x, y, items) {
   ctx.items = items;
   ctx.el.innerHTML = items.map((m, i) => m === "-" ? "<hr>" : m.head ? `<div class="ctx-head">${esc(m.head)}</div>`
-    : `<button role="${m.on === undefined ? "menuitem" : "menuitemcheckbox"}"${m.on === undefined ? "" : ` aria-checked="${m.on}"`} data-i="${i}">${esc(m.label)}${m.on ? "<i>✓</i>" : ""}</button>`).join("");
+    : `<button role="${m.on === undefined ? "menuitem" : "menuitemcheckbox"}"${m.on === undefined ? "" : ` aria-checked="${m.on}"`}${m.danger ? ' class="danger"' : ""} data-i="${i}">${esc(m.label)}${m.on ? "<i>✓</i>" : ""}</button>`).join("");
   ctx.el.hidden = false;
   const r = ctx.el.getBoundingClientRect();
   ctx.el.style.left = Math.max(8, Math.min(x, innerWidth - r.width - 8)) + "px";
@@ -775,6 +784,129 @@ document.addEventListener("keydown", (e) => {
     bs[i < 0 ? (d > 0 ? 0 : bs.length - 1) : (i + d + bs.length) % bs.length].focus();
   }
 }, true);
+
+// ---------- rename and delete ----------
+const ren = { dlg: $("#renameDialog"), form: $("#renameForm"), err: $("#renameErr"), v: null };
+const del = { dlg: $("#deleteDialog"), go: $("#deleteGo"), list: [] };
+document.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => b.closest("dialog").close()));
+function askRename(v) {
+  ren.v = v; ren.err.hidden = true;
+  ren.form.name.value = baseName(v.name);
+  $("#renameExt").textContent = v.name.slice(baseName(v.name).length);
+  ren.dlg.showModal(); ren.form.name.select();
+}
+ren.form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const { id, rel } = ren.v;
+  try {
+    const r = await api("/api/files/rename", { method: "POST", body: { id, rel, name: ren.form.name.value } });
+    ren.dlg.close();
+    const it = state.byId.get(id); if (it) { Object.assign(it, r); refreshCard(it); }
+    if (state.cur && state.cur.id === id) {
+      Object.assign(state.cur, r, { media: mediaUrl({ id, name: r.name }) });
+      renderPlayerInfo();
+    }
+    toast("Renamed");
+  } catch (err) { ren.err.textContent = err.message; ren.err.hidden = false; }
+});
+function askDelete(list) {
+  if (!list.length) return toast("Select some videos first");
+  del.list = list;
+  const n = list.length, size = list.reduce((s, v) => s + (v.size || 0), 0);
+  $("#deleteTitle").textContent = n === 1 ? "Delete this video?" : `Delete ${n} videos?`;
+  $("#deleteList").innerHTML = list.slice(0, 100).map((v) => `<li>${esc(v.rel)}</li>`).join("") + (n > 100 ? `<li>and ${n - 100} more</li>` : "");
+  del.go.textContent = `Delete ${n === 1 ? "" : n + " videos "}(${fmtSize(size)})`; del.go.disabled = false;
+  del.dlg.showModal();
+}
+del.go.onclick = async () => {
+  del.go.disabled = true; del.go.textContent = "Deleting…";
+  const list = del.list;
+  let r;
+  try { r = await api("/api/files/delete", { method: "POST", body: { items: list.map((v) => ({ id: v.id, rel: v.rel })) } }); }
+  catch (e) { del.dlg.close(); return toast(e.message, 6000); }
+  del.dlg.close();
+  const gone = new Set(r.deleted);
+  if (state.cur && gone.has(state.cur.id)) closePlayer();
+  const shown = state.items.filter((v) => gone.has(v.id)).length;
+  gone.forEach((id) => {
+    const el = els.grid.querySelector(`.card[data-id="${id}"]`); if (el) el.remove();
+    state.byId.delete(id); state.selected.delete(id);
+  });
+  state.items = state.items.filter((v) => !gone.has(v.id));
+  state.offset -= shown; state.total -= shown;
+  if (state.selecting && !state.selected.size) setSelecting(false); else renderBulk();
+  state.knownCount = null;
+  loadTags(); pollStatus(); updateFilters(); if (state.tab === "folders") loadFolders();
+  renderStatus(); renderEmpty(); if (!state.done && nearBottom()) loadMore();
+  const n = gone.size, bad = r.errors.length;
+  toast((n ? `${n} video${n === 1 ? "" : "s"} deleted` : "Nothing was deleted") + (bad ? `. ${n ? bad + " failed: " : ""}${r.errors[0].error}` : ""), bad ? 7000 : 3000);
+};
+const selectedVideos = () => state.items.filter((v) => state.selected.has(v.id));
+$("#bulkDelete").onclick = () => askDelete(selectedVideos());
+$("#pRename").onclick = () => askRename(state.cur);
+$("#pDelete").onclick = () => askDelete([state.cur]);
+
+// ---------- drag a box to select (mouse only; a finger scrolls) ----------
+const mq = { el: $("#marquee"), on: false, down: null, x: 0, y: 0, base: null, fresh: false, raf: 0 };
+$("main").addEventListener("pointerdown", (e) => {
+  if (e.pointerType !== "mouse" || e.button !== 0 || !ctx.el.hidden || Date.now() < ctx.mute) return;
+  if (e.target.closest("button, a, input, select, .filters, .status-line")) return;
+  mq.down = { x: e.clientX, y: e.clientY + scrollY, sy: e.clientY, add: state.selecting || e.ctrlKey || e.metaKey || e.shiftKey };
+});
+els.grid.addEventListener("dragstart", (e) => e.preventDefault());
+window.addEventListener("pointermove", (e) => {
+  if (!mq.down) return;
+  if (!(e.buttons & 1)) return endMarquee(false);
+  mq.x = e.clientX; mq.y = e.clientY;
+  if (!mq.on) {
+    if (Math.hypot(mq.x - mq.down.x, mq.y - mq.down.sy) < 8) return;
+    mq.on = true; mq.fresh = !state.selecting;
+    mq.base = new Set(mq.down.add ? state.selected : []);
+    document.body.classList.add("marquee");
+    document.querySelectorAll(".scrubbing").forEach((c) => c.classList.remove("scrubbing"));
+    if (document.activeElement) document.activeElement.blur();
+    getSelection().removeAllRanges();
+    if (mq.fresh) setSelecting(true);
+    mq.raf = requestAnimationFrame(marqueeFrame);
+  }
+});
+function marqueeFrame() {
+  if (!mq.on) return;
+  // scroll when the pointer is near the top or bottom edge
+  const top = document.querySelector(".top").offsetHeight, edge = 50;
+  const d = mq.y < top + edge ? mq.y - top - edge : mq.y > innerHeight - edge ? mq.y - innerHeight + edge : 0;
+  if (d) window.scrollBy(0, Math.max(-25, Math.min(25, d / 2)));
+  const y0 = mq.down.y - scrollY;
+  const b = { l: Math.min(mq.x, mq.down.x), r: Math.max(mq.x, mq.down.x), t: Math.min(mq.y, y0), b: Math.max(mq.y, y0) };
+  mq.el.hidden = false;
+  mq.el.style.cssText = `left:${b.l}px;top:${b.t}px;width:${b.r - b.l}px;height:${b.b - b.t}px`;
+  let changed = false;
+  const cards = [...els.grid.children], rects = cards.map((c) => c.getBoundingClientRect());
+  cards.forEach((c, i) => {
+    const r = rects[i], id = +c.dataset.id;
+    const want = mq.base.has(id) || (r.left < b.r && r.right > b.l && r.top < b.b && r.bottom > b.t);
+    if (want === state.selected.has(id)) return;
+    want ? state.selected.add(id) : state.selected.delete(id);
+    c.classList.toggle("selected", want); changed = true;
+  });
+  if (changed) renderBulk();
+  mq.raf = requestAnimationFrame(marqueeFrame);
+}
+function endMarquee(cancel) {
+  if (!mq.on) { mq.down = null; return; }
+  if (!cancel) { cancelAnimationFrame(mq.raf); marqueeFrame(); }
+  mq.on = false; mq.down = null; cancelAnimationFrame(mq.raf);
+  mq.el.hidden = true; document.body.classList.remove("marquee");
+  ctx.mute = Date.now() + 100;   // the click that follows must not open or toggle a card
+  if (cancel) els.grid.querySelectorAll(".card").forEach((c) => {
+    const id = +c.dataset.id, on = mq.base.has(id);
+    on ? state.selected.add(id) : state.selected.delete(id); c.classList.toggle("selected", on);
+  });
+  if (mq.fresh && !state.selected.size) setSelecting(false); else renderBulk();
+}
+window.addEventListener("pointerup", () => endMarquee(false));
+window.addEventListener("pointercancel", () => endMarquee(true));
+document.addEventListener("keydown", (e) => { if (mq.on && e.key === "Escape") { e.stopPropagation(); endMarquee(true); } }, true);
 
 // ---------- color themes ----------
 // The colors themselves are at the top of style.css.
@@ -1154,6 +1286,8 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
+  if (e.key === "Delete" && state.selected.size) return askDelete(selectedVideos());
+  if (e.key === "F2" && state.selected.size === 1) { e.preventDefault(); const [v] = selectedVideos(); if (v) askRename(v); return; }
   if (e.key === "/") { e.preventDefault(); els.search.focus(); els.search.select(); }
   else if (e.key === "r") playRandom();
 });
