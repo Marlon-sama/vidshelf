@@ -1,0 +1,669 @@
+"use strict";
+(() => {
+const $ = (s) => document.querySelector(s);
+const PAGE = 60;
+const SPRITE_FRAMES = 10;
+
+const els = {
+  search: $("#search"), sort: $("#sort"), grid: $("#grid"), sentinel: $("#sentinel"), empty: $("#empty"),
+  status: $("#statusLine"), tagList: $("#tagList"), tagFilter: $("#tagFilter"), tagOptions: $("#tagOptions"),
+  untaggedBtn: $("#untaggedBtn"), untaggedCount: $("#untaggedCount"), sidebar: $("#sidebar"),
+  player: $("#player"), video: $("#video"), tcBar: $("#tcBar"), tcSeek: $("#tcSeek"), tcTime: $("#tcTime"), tcDur: $("#tcDur"),
+  pTitle: $("#pTitle"), pFolder: $("#pFolder"), pMeta: $("#pMeta"), pTags: $("#pTags"), tagForm: $("#tagForm"),
+  tagInput: $("#tagInput"), pMode: $("#pMode"), pDownload: $("#pDownload"),
+  folderList: $("#folderList"), folderFilter: $("#folderFilter"),
+  bulkBar: $("#bulkBar"), bulkCount: $("#bulkCount"), bulkTag: $("#bulkTag"), toast: $("#toast"),
+};
+
+const state = {
+  q: "", sort: "added", seed: newSeed(), offset: 0, total: 0, items: [], byId: new Map(),
+  loading: false, done: false, gen: 0,
+  selecting: false, selected: new Set(), lastClicked: null,
+  tags: [], untagged: 0, editTags: false,
+  folders: [], expanded: new Set(store0("expanded", [])), tab: store0("tab", "tags"),
+  cur: null, mode: "direct", tcOffset: 0, tcDragging: false,
+  status: null, knownCount: null,
+};
+
+function store0(k, d) { try { const v = localStorage.getItem("vidshelf." + k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } }
+function newSeed() { return Math.floor(Math.random() * 3.9e9) + 1e6; }
+
+// ---------- helpers ----------
+async function api(path, opts = {}) {
+  const init = { method: opts.method || "GET", headers: {} };
+  if (opts.body !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
+  const r = await fetch(path, init);
+  let data = null;
+  try { data = await r.json(); } catch (_) { /* empty */ }
+  if (!r.ok) throw new Error((data && data.error) || r.statusText);
+  return data;
+}
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function fmtDur(s) {
+  if (s == null || !isFinite(s)) return "";
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${m}:${String(sec).padStart(2, "0")}`;
+}
+function fmtSize(b) {
+  if (!b) return "";
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return `${b.toFixed(b < 10 && i ? 1 : 0)} ${u[i]}`;
+}
+const fmtDate = (t) => (t ? new Date(t * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "");
+let toastTimer;
+function toast(msg, ms = 3000) {
+  els.toast.textContent = msg; els.toast.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => (els.toast.hidden = true), ms);
+}
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("vidshelf." + k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } },
+  set(k, v) { try { localStorage.setItem("vidshelf." + k, JSON.stringify(v)); } catch (_) { /* ignore */ } },
+};
+const splitTags = (s) => s.split(",").map((t) => t.trim()).filter(Boolean);
+const quoteTok = (t) => (/\s/.test(t) ? `"${t}"` : t);
+
+// ---------- search tokens ----------
+function tokens(q) { return (q.match(/-?(?:[^\s"]+:)?"[^"]*"|\S+/g) || []); }
+function tokTag(t) {
+  const neg = t.startsWith("-"); const s = neg ? t.slice(1) : t;
+  const m = s.match(/^(?:#|tag:)(.+)$/i);
+  return m ? { neg, name: m[1].replace(/^"|"$/g, "").toLowerCase() } : null;
+}
+function toggleTagInQuery(name, exclude) {
+  let toks = tokens(state.q);
+  const had = toks.find((t) => { const x = tokTag(t); return x && x.name === name; });
+  toks = toks.filter((t) => { const x = tokTag(t); return !(x && x.name === name); });
+  const hadSame = had && tokTag(had).neg === !!exclude;
+  if (!hadSame) toks.push((exclude ? "-#" : "#") + name);
+  setQuery(toks.join(" "));
+}
+function setQuery(q) {
+  els.search.value = q; state.q = q.trim(); reset(); renderTags(); if (state.folders.length) renderFolders();
+}
+
+// ---------- hash state ----------
+function readHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  return { q: p.get("q") || "", sort: p.get("sort") || store.get("sort", "added"), v: p.get("v") };
+}
+function writeHash() {
+  const p = new URLSearchParams();
+  if (state.q) p.set("q", state.q);
+  if (state.sort !== "added") p.set("sort", state.sort);
+  if (state.cur) p.set("v", state.cur.id);
+  const h = p.toString();
+  if (location.hash.slice(1) !== h) history.replaceState(null, "", h ? "#" + h : location.pathname);
+}
+
+// ---------- grid ----------
+function reset() {
+  state.gen++; state.offset = 0; state.items = []; state.byId.clear(); state.done = false; state.loading = false;
+  if (state.sort === "random") state.seed = newSeed();
+  els.grid.innerHTML = ""; els.empty.hidden = true;
+  writeHash(); loadMore();
+}
+
+async function loadMore() {
+  if (state.loading || state.done) return;
+  state.loading = true;
+  const gen = state.gen;
+  const params = new URLSearchParams({ q: state.q, sort: state.sort, offset: state.offset, limit: PAGE, seed: state.seed });
+  try {
+    const res = await api("/api/videos?" + params);
+    if (gen !== state.gen) return;
+    state.total = res.total;
+    for (const v of res.items) { state.items.push(v); state.byId.set(v.id, v); }
+    state.offset += res.items.length;
+    if (res.items.length < PAGE) state.done = true;
+    const frag = document.createDocumentFragment();
+    res.items.forEach((v) => frag.appendChild(cardEl(v)));
+    els.grid.appendChild(frag);
+    renderStatus(); renderEmpty();
+  } catch (e) {
+    toast("Could not load videos: " + e.message);
+    state.done = true;
+  } finally {
+    if (gen === state.gen) state.loading = false;
+  }
+  if (gen === state.gen && !state.done && nearBottom()) loadMore();
+}
+function nearBottom() { return els.sentinel.getBoundingClientRect().top < window.innerHeight + 1200; }
+new IntersectionObserver((e) => { if (e[0].isIntersecting) loadMore(); }, { rootMargin: "1200px" }).observe(els.sentinel);
+
+function renderEmpty() {
+  if (state.items.length) { els.empty.hidden = true; return; }
+  const st = state.status;
+  let html;
+  if (state.q) html = `<h3>Nothing matches “${esc(state.q)}”</h3><p>Try fewer words, or <a href="#" class="link-btn" id="clearQ">clear the search</a>.</p>`;
+  else if (st && st.scanning) html = `<h3>Scanning your folders…</h3><p>Videos will show up here in a moment.</p>`;
+  else html = `<h3>No videos yet</h3><p>VidShelf is watching: ${esc((st && st.roots || []).join(", "))}</p>`;
+  els.empty.innerHTML = html; els.empty.hidden = false;
+  const c = $("#clearQ"); if (c) c.onclick = (e) => { e.preventDefault(); setQuery(""); };
+}
+
+function cardInner(v) {
+  const thumb = v.thumb
+    ? `<img loading="lazy" decoding="async" src="${v.thumb}" alt="">`
+    : `<div class="ph">${v.state === 2 ? "No preview" : '<span class="spin"></span>'}</div>`;
+  return `<div class="thumb">${thumb}<div class="scrub"></div><div class="scrub-bar"></div>
+      ${v.duration ? `<span class="dur">${fmtDur(v.duration)}</span>` : ""}
+      ${v.views ? "" : '<span class="newdot" title="Not watched yet"></span>'}<span class="check">✓</span></div>
+    <div class="cinfo"><div class="cname" title="${esc(v.rel)}">${esc(v.name)}</div>
+      ${v.tags.length ? `<div class="ctags">${v.tags.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}</div>`;
+}
+function cardEl(v) {
+  const el = document.createElement("div");
+  el.className = "card" + (state.selected.has(v.id) ? " selected" : "");
+  el.dataset.id = v.id;
+  el.innerHTML = cardInner(v);
+  return el;
+}
+function refreshCard(v) {
+  const el = els.grid.querySelector(`.card[data-id="${v.id}"]`);
+  if (el) el.innerHTML = cardInner(v);
+}
+
+// clicks
+els.grid.addEventListener("click", (e) => {
+  const card = e.target.closest(".card"); if (!card) return;
+  const id = +card.dataset.id;
+  if (state.selecting || e.ctrlKey || e.metaKey || e.shiftKey) {
+    if (!state.selecting) setSelecting(true);
+    if (e.shiftKey && state.lastClicked != null) selectRange(state.lastClicked, id);
+    else toggleSelect(id);
+    state.lastClicked = id;
+    return;
+  }
+  openPlayer(id);
+});
+// hover scrub through sprite
+els.grid.addEventListener("mousemove", (e) => {
+  const thumb = e.target.closest(".thumb"); if (!thumb) return;
+  const card = thumb.parentElement; const v = state.byId.get(+card.dataset.id);
+  if (!v || !v.sprite) return;
+  const r = thumb.getBoundingClientRect();
+  const f = Math.min(0.999, Math.max(0, (e.clientX - r.left) / r.width));
+  const idx = Math.floor(f * SPRITE_FRAMES);
+  const s = thumb.querySelector(".scrub");
+  if (!s.style.backgroundImage) { s.style.backgroundImage = `url("${v.sprite}")`; s.style.backgroundSize = `${SPRITE_FRAMES * 100}% 100%`; }
+  s.style.backgroundPosition = `${(idx / (SPRITE_FRAMES - 1)) * 100}% 0`;
+  thumb.querySelector(".scrub-bar").style.width = `${f * 100}%`;
+  card.classList.add("scrubbing");
+});
+els.grid.addEventListener("mouseout", (e) => {
+  const card = e.target.closest(".card");
+  if (card && !card.contains(e.relatedTarget)) card.classList.remove("scrubbing");
+});
+
+// ---------- selection / bulk tagging ----------
+function setSelecting(on) {
+  state.selecting = on;
+  document.body.classList.toggle("selecting", on);
+  $("#selectBtn").classList.toggle("on", on);
+  if (!on) { state.selected.clear(); els.grid.querySelectorAll(".card.selected").forEach((c) => c.classList.remove("selected")); }
+  renderBulk();
+}
+function toggleSelect(id, force) {
+  const on = force ?? !state.selected.has(id);
+  on ? state.selected.add(id) : state.selected.delete(id);
+  const el = els.grid.querySelector(`.card[data-id="${id}"]`); if (el) el.classList.toggle("selected", on);
+  renderBulk();
+}
+function selectRange(a, b) {
+  const ids = state.items.map((v) => v.id);
+  let i = ids.indexOf(a), j = ids.indexOf(b);
+  if (i < 0 || j < 0) return toggleSelect(b);
+  if (i > j) [i, j] = [j, i];
+  for (let k = i; k <= j; k++) toggleSelect(ids[k], true);
+}
+function renderBulk() {
+  els.bulkBar.hidden = !state.selecting;
+  const n = state.selected.size;
+  els.bulkCount.textContent = `${n} selected`;
+}
+async function bulk(kind) {
+  const tags = splitTags(els.bulkTag.value);
+  if (!tags.length) { els.bulkTag.focus(); return toast("Type a tag first"); }
+  if (!state.selected.size) return toast("Select some videos first");
+  try {
+    const res = await api("/api/bulk/tags", { method: "POST", body: { ids: [...state.selected], [kind]: tags } });
+    for (const [id, t] of Object.entries(res.items)) { const v = state.byId.get(+id); if (v) { v.tags = t; refreshCard(v); } }
+    toast(`${kind === "add" ? "Tagged" : "Untagged"} ${state.selected.size} video${state.selected.size === 1 ? "" : "s"}`);
+    els.bulkTag.value = "";
+    loadTags();
+  } catch (e) { toast(e.message); }
+}
+$("#selectBtn").onclick = () => setSelecting(!state.selecting);
+$("#bulkAdd").onclick = () => bulk("add");
+$("#bulkRemove").onclick = () => bulk("remove");
+$("#bulkAll").onclick = () => state.items.forEach((v) => toggleSelect(v.id, true));
+$("#bulkNone").onclick = () => [...state.selected].forEach((id) => toggleSelect(id, false));
+$("#bulkDone").onclick = () => setSelecting(false);
+els.bulkTag.addEventListener("keydown", (e) => { if (e.key === "Enter") bulk("add"); });
+
+// ---------- tags sidebar ----------
+async function loadTags() {
+  try {
+    const res = await api("/api/tags");
+    state.tags = res.tags; state.untagged = res.untagged;
+    renderTags();
+    els.tagOptions.innerHTML = res.tags.map((t) => `<option value="${esc(t.name)}">`).join("");
+  } catch (e) { /* ignore */ }
+}
+function renderTags() {
+  const f = els.tagFilter.value.trim().toLowerCase();
+  const active = new Map();
+  tokens(state.q).forEach((t) => { const x = tokTag(t); if (x) active.set(x.name, x.neg); });
+  els.untaggedCount.textContent = state.untagged || "";
+  els.untaggedBtn.classList.toggle("active", /(^|\s)is:untagged(\s|$)/.test(state.q));
+  const list = state.tags.filter((t) => !f || t.name.includes(f));
+  els.tagList.innerHTML = list.length
+    ? list.map((t) => {
+      const cls = active.has(t.name) ? (active.get(t.name) ? " excluded" : " active") : "";
+      return `<li><button class="tagrow${cls}" data-tag="${esc(t.name)}"><span class="tname">${esc(t.name)}</span>
+        <span class="count">${t.count}</span><span class="tedit"><span data-act="rename" title="Rename / merge">✎</span><span data-act="delete" title="Delete tag">✕</span></span></button></li>`;
+    }).join("")
+    : `<li class="side-hint">${state.tags.length ? "No tags match" : "No tags yet. Open a video and add some."}</li>`;
+}
+els.tagList.addEventListener("click", async (e) => {
+  const row = e.target.closest(".tagrow"); if (!row) return;
+  const name = row.dataset.tag;
+  const act = e.target.dataset.act;
+  if (act === "rename") {
+    const to = prompt(`Rename tag “${name}” to (an existing name merges them):`, name);
+    if (!to || to.trim().toLowerCase() === name) return;
+    try { await api("/api/tags/rename", { method: "POST", body: { from: name, to } }); await loadTags(); reset(); } catch (err) { toast(err.message); }
+    return;
+  }
+  if (act === "delete") {
+    const t = state.tags.find((x) => x.name === name);
+    if (!confirm(`Remove tag “${name}” from ${t ? t.count : "all"} video(s)?`)) return;
+    try { await api("/api/tags/delete", { method: "POST", body: { name } }); await loadTags(); reset(); } catch (err) { toast(err.message); }
+    return;
+  }
+  toggleTagInQuery(name, e.shiftKey || e.altKey);
+  closeSidebarMobile();
+});
+els.untaggedBtn.onclick = () => {
+  const toks = tokens(state.q);
+  const has = toks.includes("is:untagged");
+  setQuery((has ? toks.filter((t) => t !== "is:untagged") : toks.filter((t) => !tokTag(t) || tokTag(t).neg).concat("is:untagged")).join(" "));
+  closeSidebarMobile();
+};
+els.tagFilter.addEventListener("input", renderTags);
+$("#manageTags").onclick = () => {
+  state.editTags = !state.editTags;
+  els.sidebar.classList.toggle("editing", state.editTags);
+  $("#manageTags").textContent = state.editTags ? "Done" : "Edit";
+};
+$("#sidebarToggle").onclick = () => { document.body.classList.toggle("side-open"); $("#backdrop").hidden = !document.body.classList.contains("side-open"); };
+$("#backdrop").onclick = closeSidebarMobile;
+function closeSidebarMobile() { document.body.classList.remove("side-open"); $("#backdrop").hidden = true; }
+
+// ---------- sidebar tabs ----------
+function setTab(tab) {
+  state.tab = tab; store.set("tab", tab);
+  document.querySelectorAll(".side-tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+  $("#tabTags").hidden = tab !== "tags";
+  $("#tabFolders").hidden = tab !== "folders";
+  if (tab === "folders") loadFolders();
+}
+document.querySelectorAll(".side-tab").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
+
+// ---------- folders ----------
+async function loadFolders() {
+  try {
+    const res = await api("/api/folders");
+    state.folders = res.folders;
+    renderFolders();
+  } catch (e) { toast("Could not load folders: " + e.message); }
+}
+const isUnder = (p, parent) => p !== parent && p.startsWith(parent.endsWith("/") ? parent : parent + "/");
+function currentFolderTok() {
+  const t = tokens(state.q).find((x) => /^(folder|in):/i.test(x));
+  return t ? t.split(":").slice(1).join(":").replace(/^"|"$/g, "").replace(/^\/+|\/+$/g, "") : null;
+}
+function renderFolders() {
+  const fs = state.folders;
+  const f = els.folderFilter.value.trim().toLowerCase();
+  const hasKids = new Set();
+  fs.forEach((x, i) => { const n = fs[i + 1]; if (n && isUnder(n.path, x.path)) hasKids.add(x.path); });
+  let visible;
+  if (f) {
+    // matching folders plus their ancestors, everything expanded
+    const keep = new Set();
+    fs.forEach((x) => {
+      if (x.rel.toLowerCase().includes(f) || x.name.toLowerCase().includes(f)) {
+        keep.add(x.path);
+        fs.forEach((a) => { if (isUnder(x.path, a.path)) keep.add(a.path); });
+      }
+    });
+    visible = fs.filter((x) => keep.has(x.path));
+  } else {
+    // hide anything below a collapsed folder (roots start expanded)
+    const isOpen = (x) => x.depth === 0 ? !state.expanded.has("-" + x.path) : state.expanded.has(x.path);
+    const closed = fs.filter((x) => hasKids.has(x.path) && !isOpen(x)).map((x) => x.path);
+    visible = fs.filter((x) => !closed.some((c) => isUnder(x.path, c)));
+    visible.forEach((x) => (x._open = isOpen(x)));
+  }
+  const cur = currentFolderTok();
+  els.folderList.innerHTML = visible.length ? visible.map((x) => {
+    const on = !x.hidden && !x.parent_hidden;
+    const open = f ? true : x._open;
+    const cls = ["frow", on ? "" : "off", x.depth === 0 ? "root" : "", cur != null && cur === x.rel && x.rel ? "current" : ""].join(" ");
+    return `<li class="${cls}" style="--d:${x.depth}" data-path="${esc(x.path)}">
+      <button class="caret ${hasKids.has(x.path) ? "" : "leaf"} ${open ? "open" : ""}" title="Expand / collapse">▶</button>
+      <input type="checkbox" ${on ? "checked" : ""} ${x.parent_hidden ? 'disabled title="A parent folder is hidden"' : 'title="Show / hide this folder"'}>
+      <button class="fname" title="${esc(x.rel || x.path)}">${esc(x.name)}</button>
+      <span class="count">${x.count.toLocaleString()}</span></li>`;
+  }).join("") : `<li class="side-hint">${fs.length ? "No folders match" : "No folders found yet"}</li>`;
+  $("#foldersAll").hidden = !fs.some((x) => x.hidden);
+}
+els.folderList.addEventListener("click", (e) => {
+  const li = e.target.closest(".frow"); if (!li) return;
+  const x = state.folders.find((y) => y.path === li.dataset.path); if (!x) return;
+  if (e.target.classList.contains("caret")) {
+    const key = x.depth === 0 ? "-" + x.path : x.path;   // roots are open by default
+    state.expanded.has(key) ? state.expanded.delete(key) : state.expanded.add(key);
+    store.set("expanded", [...state.expanded]);
+    renderFolders();
+  } else if (e.target.classList.contains("fname")) {
+    const toks = tokens(state.q).filter((t) => !/^(folder|in):/i.test(t));
+    if (x.rel && currentFolderTok() !== x.rel) toks.push("folder:" + quoteTok(x.rel));
+    setQuery(toks.join(" "));
+    renderFolders();
+    closeSidebarMobile();
+  }
+});
+els.folderList.addEventListener("change", async (e) => {
+  if (e.target.type !== "checkbox") return;
+  const li = e.target.closest(".frow");
+  await setFolderHidden({ path: li.dataset.path, hidden: !e.target.checked });
+});
+async function setFolderHidden(body) {
+  try {
+    await api("/api/folders/hidden", { method: "POST", body });
+    await loadFolders();
+    state.knownCount = null;  // visible count changes on purpose; don't flag "library changed"
+    reset(); loadTags(); pollStatus();
+  } catch (err) { toast(err.message); loadFolders(); }
+}
+$("#foldersAll").onclick = () => setFolderHidden({ hidden: [] });
+els.folderFilter.addEventListener("input", renderFolders);
+
+// ---------- status ----------
+function renderStatus() {
+  const st = state.status;
+  const parts = [];
+  parts.push(`<span><b>${state.total.toLocaleString()}</b> ${state.q ? "matching" : "videos"}${state.q && st ? ` of ${st.videos.toLocaleString()}` : ""}</span>`);
+  if (st && !state.q) {
+    if (st.seconds) parts.push(`<span>${st.seconds >= 36000 ? Math.round(st.seconds / 3600).toLocaleString() + " h" : fmtDur(st.seconds)} total</span>`);
+    if (st.bytes) parts.push(`<span>${fmtSize(st.bytes)}</span>`);
+  }
+  if (st && st.hidden) parts.push(`<button class="link-btn" id="hiddenInfo" title="Manage in the Folders tab">${st.hidden.toLocaleString()} hidden in ${st.hidden_folders} folder${st.hidden_folders === 1 ? "" : "s"}</button>`);
+  if (st && st.scanning) parts.push(`<span class="work"><span class="spin sm"></span>Scanning folders…</span>`);
+  if (st && st.pending) parts.push(`<span class="work"><span class="spin sm"></span>Making thumbnails: ${st.pending.toLocaleString()} left</span>`);
+  if (st && state.knownCount != null && st.videos !== state.knownCount && !st.scanning)
+    parts.push(`<button class="link-btn" id="refreshBtn">Library changed, refresh</button>`);
+  els.status.innerHTML = parts.join("");
+  const rb = $("#refreshBtn"); if (rb) rb.onclick = () => { state.knownCount = st.videos; reset(); loadTags(); if (state.tab === "folders") loadFolders(); };
+  const hi = $("#hiddenInfo"); if (hi) hi.onclick = () => { setTab("folders"); if (innerWidth <= 900) { document.body.classList.add("side-open"); $("#backdrop").hidden = false; } };
+  $("#rescanBtn").classList.toggle("spinning", !!(st && st.scanning));
+}
+let statusTimer;
+async function pollStatus() {
+  clearTimeout(statusTimer);
+  try {
+    const prev = state.status;
+    const st = await api("/api/status");
+    state.status = st;
+    if (state.knownCount == null && !st.scanning) state.knownCount = st.videos;
+    // First scan just finished and we're showing nothing: load automatically.
+    if (prev && prev.scanning && !st.scanning && (state.items.length === 0 || state.knownCount === 0)) {
+      state.knownCount = st.videos; reset(); loadTags();
+    }
+    if (prev && prev.pending !== st.pending) refreshPendingThumbs();
+    renderStatus();
+    if (!state.items.length) renderEmpty();
+  } catch (_) { /* server restarting? */ }
+  const busy = state.status && (state.status.scanning || state.status.pending);
+  statusTimer = setTimeout(pollStatus, busy ? 3000 : 30000);
+}
+async function refreshPendingThumbs() {
+  const ids = state.items.filter((v) => !v.thumb && v.state !== 2).map((v) => v.id).slice(0, 500);
+  if (!ids.length) return;
+  try {
+    const res = await api("/api/thumbs?ids=" + ids.join(","));
+    for (const n of res.items) {
+      const v = state.byId.get(n.id); if (!v) continue;
+      Object.assign(v, n); refreshCard(v);
+    }
+  } catch (_) { /* ignore */ }
+}
+$("#rescanBtn").onclick = async () => {
+  try {
+    const r = await api("/api/rescan", { method: "POST" });
+    toast(r.started ? "Rescanning folders…" : "A scan is already running");
+    setTimeout(pollStatus, 500);
+  } catch (e) { toast(e.message); }
+};
+
+// ---------- player ----------
+async function openPlayer(id) {
+  let v;
+  try { v = await api("/api/videos/" + id); } catch (e) { return toast(e.message); }
+  state.cur = v;
+  els.player.hidden = false;
+  document.body.style.overflow = "hidden";
+  renderPlayerInfo();
+  startPlayback(v.play, 0);
+  writeHash();
+  api(`/api/videos/${id}/view`, { method: "POST" }).then(() => {
+    const it = state.byId.get(id); if (it && !it.views) { it.views = 1; refreshCard(it); }
+  }).catch(() => {});
+}
+function closePlayer() {
+  els.video.pause();
+  els.video.removeAttribute("src"); els.video.load();
+  els.player.hidden = true;
+  document.body.style.overflow = "";
+  state.cur = null;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  writeHash();
+}
+function absTime() { return state.mode === "transcode" ? state.tcOffset + (els.video.currentTime || 0) : (els.video.currentTime || 0); }
+
+function startPlayback(mode, t) {
+  const v = state.cur; if (!v) return;
+  const vid = els.video;
+  state.mode = mode;
+  els.pMode.textContent = mode === "direct" ? "Problems? Transcode" : "Try direct playback";
+  vid.onerror = null; vid.onloadedmetadata = null;
+  if (mode === "direct") {
+    els.tcBar.hidden = true;
+    vid.src = v.media;
+    vid.onloadedmetadata = () => {
+      // Some browsers "play" unsupported video as audio only.
+      if (v.width && vid.videoWidth === 0 && v.vcodec) return fallback();
+      if (t) vid.currentTime = t;
+    };
+    vid.onerror = fallback;
+  } else {
+    els.tcBar.hidden = false;
+    state.tcOffset = t || 0;
+    els.tcSeek.max = Math.max(1, Math.floor(v.duration || 0));
+    els.tcSeek.value = state.tcOffset;
+    els.tcDur.textContent = fmtDur(v.duration);
+    els.tcTime.textContent = fmtDur(state.tcOffset);
+    vid.src = `${v.stream}?t=${state.tcOffset.toFixed(1)}`;
+    vid.onerror = () => { if (state.cur === v && state.mode === "transcode") toast("Playback failed for this file"); };
+  }
+  vid.play().catch(() => {});
+  function fallback() {
+    if (state.cur !== v || state.mode !== "direct") return;
+    toast("Your browser can't play this file directly, converting it live…");
+    startPlayback("transcode", vid.currentTime || 0);
+  }
+}
+els.video.addEventListener("timeupdate", () => {
+  if (state.mode !== "transcode" || state.tcDragging) return;
+  const t = absTime();
+  els.tcSeek.value = t; els.tcTime.textContent = fmtDur(t);
+});
+els.tcSeek.addEventListener("input", () => { state.tcDragging = true; els.tcTime.textContent = fmtDur(+els.tcSeek.value); });
+els.tcSeek.addEventListener("change", () => { state.tcDragging = false; startPlayback("transcode", +els.tcSeek.value); });
+function seekBy(d) {
+  const v = state.cur; if (!v) return;
+  if (state.mode === "transcode") {
+    const t = Math.max(0, Math.min((v.duration || 1e9) - 1, absTime() + d));
+    startPlayback("transcode", t);
+  } else {
+    els.video.currentTime = Math.max(0, els.video.currentTime + d);
+  }
+}
+
+function renderPlayerInfo() {
+  const v = state.cur;
+  els.pTitle.textContent = v.name;
+  els.pFolder.textContent = v.folder ? "📁 " + v.folder : "📁 (top folder)";
+  els.pFolder.onclick = (e) => { e.preventDefault(); if (!v.folder) return; closePlayer(); setQuery(`folder:${quoteTok(v.folder)}`); };
+  const rows = [
+    ["Length", fmtDur(v.duration)],
+    ["Resolution", v.width ? `${v.width}×${v.height}` : ""],
+    ["Video", v.vcodec ? v.vcodec.toUpperCase() + (v.pix_fmt && /10/.test(v.pix_fmt) ? " 10-bit" : "") : ""],
+    ["Audio", v.acodec ? v.acodec.toUpperCase() : "none"],
+    ["Size", fmtSize(v.size) + (v.bitrate ? ` · ${(v.bitrate / 1e6).toFixed(1)} Mb/s` : "")],
+    ["File date", fmtDate(v.mtime)],
+    ["Added", fmtDate(v.added)],
+    ["Watched", v.views ? `${v.views}×` : "never"],
+  ].filter((r) => r[1]);
+  els.pMeta.innerHTML = rows.map(([k, val]) => `<dt>${k}</dt><dd>${esc(val)}</dd>`).join("");
+  els.pDownload.href = v.media + "?dl=1";
+  renderPlayerTags();
+}
+function renderPlayerTags() {
+  const v = state.cur;
+  els.pTags.innerHTML = v.tags.length
+    ? v.tags.map((t) => `<span class="ptag"><button class="tl" data-tag="${esc(t)}" title="Show all with this tag">${esc(t)}</button><button class="x" data-tag="${esc(t)}" title="Remove">×</button></span>`).join("")
+    : `<span class="none">No tags yet</span>`;
+}
+function syncTags(id, tags) {
+  if (state.cur && state.cur.id === id) { state.cur.tags = tags; renderPlayerTags(); }
+  const it = state.byId.get(id); if (it) { it.tags = tags; refreshCard(it); }
+  loadTags();
+}
+els.pTags.addEventListener("click", async (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  const v = state.cur, tag = b.dataset.tag;
+  if (b.classList.contains("x")) {
+    try { const r = await api(`/api/videos/${v.id}/tags?tag=${encodeURIComponent(tag)}`, { method: "DELETE" }); syncTags(v.id, r.tags); }
+    catch (err) { toast(err.message); }
+  } else { closePlayer(); setQuery("#" + tag); }
+});
+els.tagForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const tags = splitTags(els.tagInput.value); if (!tags.length) return;
+  const v = state.cur;
+  try {
+    const r = await api(`/api/videos/${v.id}/tags`, { method: "POST", body: { tags } });
+    els.tagInput.value = ""; syncTags(v.id, r.tags);
+  } catch (err) { toast(err.message); }
+});
+$("#pClose").onclick = closePlayer;
+els.player.addEventListener("click", (e) => { if (e.target === els.player) closePlayer(); });
+$("#pPrev").onclick = () => step(-1);
+$("#pNext").onclick = () => step(1);
+$("#pRandom").onclick = () => playRandom();
+els.pMode.onclick = () => startPlayback(state.mode === "direct" ? "transcode" : "direct", absTime());
+$("#pThumb").onclick = async () => {
+  const v = state.cur; if (!v) return;
+  try {
+    const r = await api(`/api/videos/${v.id}/thumb`, { method: "POST", body: { t: absTime() } });
+    const it = state.byId.get(v.id); if (it) { it.thumb = r.thumb; it.state = 1; refreshCard(it); }
+    toast("Thumbnail updated");
+  } catch (err) { toast(err.message); }
+};
+
+async function step(d) {
+  if (!state.cur) return;
+  let i = state.items.findIndex((x) => x.id === state.cur.id);
+  if (i < 0) return;
+  if (d > 0 && i + 1 >= state.items.length && !state.done) { await loadMore(); }
+  const n = state.items[i + d];
+  if (n) openPlayer(n.id); else toast(d > 0 ? "That was the last one" : "That was the first one");
+}
+async function playRandom() {
+  const p = new URLSearchParams({ q: state.q });
+  if (state.cur) p.set("exclude", state.cur.id);
+  try { const r = await api("/api/random?" + p); openPlayer(r.id); }
+  catch (e) { toast(e.message === "nothing matches" ? "Nothing to pick from" : e.message); }
+}
+$("#shuffleBtn").onclick = playRandom;
+
+// ---------- keyboard ----------
+document.addEventListener("keydown", (e) => {
+  const tag = (e.target.tagName || "").toLowerCase();
+  const typing = tag === "input" || tag === "textarea" || tag === "select";
+  if (e.key === "Escape") {
+    if (typing) { e.target.blur(); return; }
+    if (!$("#help").hidden) { $("#help").hidden = true; return; }
+    if (state.cur) { closePlayer(); return; }
+    if (state.selecting) { setSelecting(false); return; }
+    return;
+  }
+  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (state.cur) {
+    const onVideo = e.target === els.video;
+    switch (e.key) {
+      case "ArrowRight": if (!onVideo || state.mode === "transcode") { e.preventDefault(); seekBy(e.shiftKey ? 60 : 10); } break;
+      case "ArrowLeft": if (!onVideo || state.mode === "transcode") { e.preventDefault(); seekBy(e.shiftKey ? -60 : -10); } break;
+      case " ": case "k": if (!onVideo || e.key === "k") { e.preventDefault(); els.video.paused ? els.video.play() : els.video.pause(); } break;
+      case "n": step(1); break;
+      case "p": step(-1); break;
+      case "r": playRandom(); break;
+      case "t": e.preventDefault(); els.tagInput.focus(); break;
+      case "m": els.video.muted = !els.video.muted; break;
+      case "f":
+        if (document.fullscreenElement) document.exitFullscreen(); else els.video.requestFullscreen?.();
+        break;
+    }
+    return;
+  }
+  if (e.key === "/") { e.preventDefault(); els.search.focus(); els.search.select(); }
+  else if (e.key === "r") playRandom();
+});
+
+// ---------- top bar ----------
+let searchTimer;
+els.search.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { const q = els.search.value.trim(); if (q !== state.q) { state.q = q; reset(); renderTags(); } }, 250);
+});
+els.sort.addEventListener("change", () => { state.sort = els.sort.value; store.set("sort", state.sort); reset(); });
+$("#helpBtn").onclick = (e) => { e.preventDefault(); $("#help").hidden = !$("#help").hidden; };
+document.addEventListener("click", (e) => { if (!e.target.closest(".search")) $("#help").hidden = true; });
+$("#brand").onclick = (e) => { e.preventDefault(); closeSidebarMobile(); setQuery(""); };
+const slider = $("#sizeSlider");
+slider.value = store.get("card", 240);
+document.documentElement.style.setProperty("--card", slider.value + "px");
+slider.addEventListener("input", () => { document.documentElement.style.setProperty("--card", slider.value + "px"); store.set("card", +slider.value); });
+
+window.addEventListener("hashchange", () => {
+  const h = readHash();
+  if (h.q !== state.q || h.sort !== state.sort) {
+    state.q = h.q; state.sort = h.sort; els.search.value = h.q; els.sort.value = h.sort; reset(); renderTags();
+  }
+});
+
+// ---------- boot ----------
+const h = readHash();
+state.q = h.q; state.sort = [...els.sort.options].some((o) => o.value === h.sort) ? h.sort : "added";
+els.search.value = state.q; els.sort.value = state.sort;
+reset();
+loadTags();
+setTab(state.tab === "folders" ? "folders" : "tags");
+pollStatus();
+if (h.v && /^\d+$/.test(h.v)) openPlayer(+h.v);
+})();

@@ -1,0 +1,108 @@
+# VidShelf
+
+A small self-hosted web app for a folder full of random videos. Point it at one or more folders and you get:
+
+- a **thumbnail grid** with hover-scrub previews (move the mouse across a thumbnail to skim through the video)
+- **in-browser playback**. MP4/WebM/MKV/MOV play directly. AVI, WMV, FLV, MPEG-2, XviD, AC3/DTS audio and other formats are **converted live** with ffmpeg
+- **folders**: the *Folders* tab in the sidebar lists every folder it found, as a tree with video counts. Untick a folder to hide its videos (and its subfolders) from the grid, search, tags and *Surprise me*; click a folder name to browse only that folder
+- **tags**: add them in the player or tag many videos at once, then filter, rename, merge or delete them in the sidebar
+- **search** across file names, folders and tags, with a few operators (see below)
+- **Surprise me**: plays a random video from whatever you're currently filtering
+- watch counts, a "not watched yet" dot, sorting (newest, name, length, size, most watched, shuffle…)
+- automatic rescans. Tags **survive renames and moves** because files are matched by a content fingerprint
+
+Your video folders are **only read, never modified**. Everything VidShelf creates (an SQLite database plus thumbnails) goes into its data folder.
+
+No libraries to install: it only needs Python 3.9+ and ffmpeg.
+
+---
+
+## Run it
+
+### Option A: Docker Compose with the prebuilt image (recommended)
+
+GitHub builds a fresh image (`ghcr.io/YOUR_GITHUB_USER/vidshelf`) every time code is pushed to `main`, for both normal x86 servers and ARM boxes like a Raspberry Pi.
+
+1. On your server, put `docker-compose.yml` in a folder, for example `~/vidshelf`. That file is all you need there.
+2. In it, set your GitHub user name in the `image:` line and change `/srv/videos` to your video folder.
+3. Start it:
+   ```sh
+   docker compose up -d
+   ```
+4. Open `http://your-server:8642`.
+
+**Updating:**
+```sh
+docker compose pull && docker compose up -d
+```
+Your tags, hidden folders and thumbnails are kept, because they live in `./vidshelf-data`.
+
+To update automatically every night at 4:00, add this with `crontab -e`:
+```
+0 4 * * * cd ~/vidshelf && docker compose pull -q && docker compose up -d
+```
+
+To run a fixed version instead of the newest, push a tag like `v1.1.0` and use `image: ghcr.io/YOUR_GITHUB_USER/vidshelf:1.1.0`.
+
+If `docker compose pull` says *unauthorized* or *denied*, the image is private. Either make it public (GitHub → your profile → *Packages* → *vidshelf* → *Package settings* → *Change visibility*), or log in once on the server with `docker login ghcr.io -u YOUR_GITHUB_USER`, using a token with the `read:packages` scope as the password.
+
+To build the image yourself instead, uncomment `build: .` in `docker-compose.yml`, comment out `image:`, and run `docker compose up -d --build` in a full copy of this repository.
+
+### Option B: plain Python
+
+```sh
+sudo apt install ffmpeg python3          # Debian/Ubuntu
+python3 vidshelf.py --media /srv/videos --data ~/vidshelf-data
+```
+
+To run it as a service, see `vidshelf.service` (a systemd unit).
+
+The first scan starts right away. Videos appear immediately, and thumbnails fill in as they're generated (roughly 1–3 seconds per video with the default 2 workers).
+
+## Options
+
+| Flag | Env var | Default | |
+|---|---|---|---|
+| `--media DIR` (repeatable) | `VIDSHELF_MEDIA` (`:`-separated) | required | Folders to index (subfolders included) |
+| `--data DIR` | `VIDSHELF_DATA` | `./vidshelf-data` | Database + thumbnails |
+| `--port` | `VIDSHELF_PORT` | `8642` | |
+| `--host` | `VIDSHELF_HOST` | `0.0.0.0` | Use `127.0.0.1` behind a reverse proxy |
+| `--password` | `VIDSHELF_PASSWORD` | none | Require a password (browser login prompt, any user name) |
+| `--user` | `VIDSHELF_USER` | none | Also require this user name |
+| `--workers` | `VIDSHELF_WORKERS` | `2` | Parallel thumbnail jobs |
+| `--rescan-minutes` | `VIDSHELF_RESCAN_MINUTES` | `30` | `0` = only at startup and when you click rescan |
+| `--no-sprites` | `VIDSHELF_NO_SPRITES=1` | off | Skip hover previews (faster first scan) |
+| `--follow-symlinks` | `VIDSHELF_FOLLOW_SYMLINKS=1` | off | |
+| `--preset` / `--crf` | `VIDSHELF_PRESET` / `VIDSHELF_CRF` | `veryfast` / `23` | x264 settings for live conversion |
+| `--max-dim` | `VIDSHELF_MAX_DIM` | `1920` | Downscale converted video to this long side |
+| `-v` | | | Verbose logging |
+
+## Search syntax
+
+| Query | Finds |
+|---|---|
+| `beach` | name, folder path or a tag contains "beach" |
+| `#cats` or `tag:cats` | has the tag `cats` |
+| `-word`, `-#tag` | excludes |
+| `folder:holiday/2019` | inside that folder (at any depth) |
+| `dur>10m`, `dur<30s`, `dur>=1h` | by length |
+| `is:untagged`, `is:new`, `is:watched`, `is:broken` | status filters |
+| `"two words"` | exact phrase |
+
+Terms combine with AND. Click a tag in the sidebar to add it to the search; Shift-click excludes it. The search and sort settings are kept in the URL, so you can bookmark them.
+
+**Keyboard:** `/` search · `r` random · in the player: `←`/`→` ±10 s (Shift for ±60 s), `space` play/pause, `n`/`p` next/previous, `t` add tag, `f` fullscreen, `m` mute, `Esc` close.
+
+**Tagging many at once:** click **Select** (or Ctrl/⌘-click a thumbnail), Shift-click to select a range, type tags in the bar at the bottom and click **Add tag**.
+
+Tags are lowercase; spaces become `-`; commas separate several tags.
+
+## Notes
+
+- **Playback.** Files the browser can play are served directly, with full seeking. Other files are converted live to H.264/AAC, and seeking uses the orange bar under the video. If a file *looks* playable but shows a black picture or has no sound (for example HEVC on some browsers, or AC3 audio inside MP4), click **"Problems? Transcode"** in the player. Live conversion uses CPU; H.264 video in an odd container (AVI, TS, MKV with AC3) is only remuxed, which costs very little.
+- **Safari/iPhone** need byte-range support for video, so live conversion doesn't play there. Direct-playable files work fine.
+- **Hidden folders** are stored on the server, so they apply on every device. Hidden videos are not deleted or forgotten: tick the folder again, or click *Show all*, and they're back with their tags. The status line shows how many videos are hidden.
+- **Missing files.** Deleted or unmounted files are hidden, not forgotten: if they come back, their tags come back too.
+- **Behind a reverse proxy** (nginx, Caddy, Traefik): proxy everything to port 8642, and turn off response buffering for `/stream/` (nginx: `proxy_buffering off;`). Keep `--password` or use your proxy's auth if it's reachable from the internet.
+- **Backup:** the only thing worth backing up is `vidshelf.db` in the data folder. Thumbnails can always be regenerated.
+- **Start fresh:** stop the app and delete the data folder.

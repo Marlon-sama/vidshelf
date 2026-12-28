@@ -1,0 +1,25 @@
+services:
+  vidshelf:
+    # Prebuilt image from GitHub. Replace YOUR_GITHUB_USER with your GitHub user name.
+    # Update with:  docker compose pull && docker compose up -d
+    image: ghcr.io/YOUR_GITHUB_USER/vidshelf:latest
+    # To build from this folder instead, comment out "image:" above and uncomment:
+    # build: .
+    container_name: vidshelf
+    restart: unless-stopped
+    ports:
+      - "8642:8642"
+    volumes:
+      # Your videos, mounted read-only. Change the left side to your folder.
+      - /srv/videos:/media:ro
+      # Database + thumbnails live here.
+      - ./vidshelf-data:/data
+    environment:
+      # Uncomment to require a password (browser login prompt).
+      # VIDSHELF_PASSWORD: "change-me"
+      VIDSHELF_RESCAN_MINUTES: "30"
+      VIDSHELF_WORKERS: "2"
+    # Several folders? Mount each one and list them separated by ':'
+    #   - /mnt/a:/media/a:ro
+    #   - /mnt/b:/media/b:ro
+    # and set VIDSHELF_MEDIA: "/media/a:/media/b"

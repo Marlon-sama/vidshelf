@@ -1,0 +1,7 @@
+.git
+.github
+vidshelf-data
+__pycache__
+*.md
+docker-compose.yml
+vidshelf.service

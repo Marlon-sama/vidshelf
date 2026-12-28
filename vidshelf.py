@@ -1,0 +1,1230 @@
+#!/usr/bin/env python3
+"""
+VidShelf - a small self-hosted web app for browsing, searching, tagging and
+playing a folder full of arbitrary video files.
+
+Requirements: Python 3.9+ and ffmpeg/ffprobe. No third-party Python packages.
+
+    python3 vidshelf.py --media /path/to/videos --data ./vidshelf-data
+
+The media folders are only ever read, never written to. Everything VidShelf
+creates (database, thumbnails) lives in the --data folder.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import queue
+import re
+import shlex
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+__version__ = "1.1.0"
+log = logging.getLogger("vidshelf")
+
+VIDEO_EXTS = {
+    ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".flv", ".mpg",
+    ".mpeg", ".m2ts", ".mts", ".ts", ".3gp", ".3g2", ".ogv", ".vob", ".divx",
+    ".asf", ".rm", ".rmvb", ".f4v", ".mxf", ".dv",
+}
+# Containers/codecs browsers can usually play natively. Anything else is
+# transcoded on the fly; the UI also falls back to transcoding if direct
+# playback fails.
+DIRECT_CONTAINERS = {".mp4", ".m4v", ".webm", ".mov", ".mkv", ".ogv"}
+DIRECT_VCODECS = {"h264", "vp8", "vp9", "av1", "hevc", "theora"}
+DIRECT_ACODECS = {None, "aac", "mp3", "opus", "vorbis", "flac"}
+SKIP_DIRS = {"@eaDir", "#recycle", "#snapshot", "$RECYCLE.BIN", "System Volume Information", "lost+found"}
+MIME = {
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
+    ".mkv": "video/x-matroska", ".mov": "video/quicktime", ".ogv": "video/ogg",
+    ".avi": "video/x-msvideo", ".wmv": "video/x-ms-wmv", ".flv": "video/x-flv",
+    ".mpg": "video/mpeg", ".mpeg": "video/mpeg", ".ts": "video/mp2t", ".3gp": "video/3gpp",
+}
+STATIC_MIME = {
+    ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
+}
+
+THUMB_W, THUMB_H = 480, 270
+SPRITE_FRAMES, SPRITE_W, SPRITE_H = 10, 256, 144
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+class Config:
+    roots: list = []
+    data: str = ""
+    db_path: str = ""
+    password: str = ""
+    user: str = ""
+    workers: int = 2
+    rescan_minutes: float = 30
+    sprites: bool = True
+    follow_symlinks: bool = False
+    ffmpeg: str = "ffmpeg"
+    ffprobe: str = "ffprobe"
+    preset: str = "veryfast"
+    crf: int = 23
+    max_dim: int = 1920
+
+
+CFG = Config()
+
+
+# --------------------------------------------------------------------------
+# Database
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS videos(
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  root TEXT NOT NULL,
+  rel TEXT NOT NULL,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime REAL NOT NULL,
+  fp TEXT,
+  added REAL NOT NULL,
+  missing INTEGER NOT NULL DEFAULT 0,
+  state INTEGER NOT NULL DEFAULT 0,        -- 0 pending, 1 ok, 2 failed
+  thumb_v INTEGER NOT NULL DEFAULT 0,
+  has_sprite INTEGER NOT NULL DEFAULT 0,
+  duration REAL, width INTEGER, height INTEGER,
+  vcodec TEXT, acodec TEXT, pix_fmt TEXT, bitrate INTEGER,
+  views INTEGER NOT NULL DEFAULT 0,
+  last_viewed REAL
+);
+CREATE INDEX IF NOT EXISTS idx_videos_fp ON videos(fp);
+CREATE INDEX IF NOT EXISTS idx_videos_missing ON videos(missing, state);
+CREATE TABLE IF NOT EXISTS tags(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS video_tags(
+  video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  PRIMARY KEY(video_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_vt_tag ON video_tags(tag_id);
+CREATE TABLE IF NOT EXISTS settings(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+"""
+
+
+def connect() -> sqlite3.Connection:
+    con = sqlite3.connect(CFG.db_path, timeout=30, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("PRAGMA synchronous=NORMAL")
+    return con
+
+
+def init_db():
+    con = connect()
+    con.execute("PRAGMA journal_mode=WAL")
+    con.executescript(SCHEMA)
+    row = con.execute("SELECT value FROM settings WHERE key='hidden_folders'").fetchone()
+    if row:
+        try:
+            set_hidden_cache(json.loads(row[0]))
+        except ValueError:
+            pass
+    # Anything that was mid-processing when we last stopped gets retried.
+    con.close()
+
+
+# Folders the user has switched off (absolute paths). A video is hidden when it
+# lives in one of these folders or any of their subfolders.
+_HIDDEN: list = []
+_HIDDEN_LOCK = threading.Lock()
+
+
+def set_hidden_cache(paths):
+    global _HIDDEN
+    with _HIDDEN_LOCK:
+        _HIDDEN = sorted({os.path.normpath(p) for p in paths if isinstance(p, str) and p})
+
+
+def hidden_folders() -> list:
+    with _HIDDEN_LOCK:
+        return list(_HIDDEN)
+
+
+def hidden_clause():
+    """SQL (and params) that excludes videos inside hidden folders."""
+    paths = hidden_folders()
+    if not paths:
+        return "", []
+    return (" AND ".join(["v.path NOT LIKE ? ESCAPE '\\'"] * len(paths)),
+            [like_escape(p.rstrip(os.sep)) + os.sep + "%" for p in paths])
+
+
+def thumb_path(vid: int) -> str:
+    return os.path.join(CFG.data, "thumbs", str(vid // 1000), f"{vid}.jpg")
+
+
+def sprite_path(vid: int) -> str:
+    return os.path.join(CFG.data, "sprites", str(vid // 1000), f"{vid}.jpg")
+
+
+# --------------------------------------------------------------------------
+# ffmpeg helpers
+# --------------------------------------------------------------------------
+
+def run(cmd, timeout):
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log.warning("timeout: %s", " ".join(shlex.quote(c) for c in cmd[:8]))
+        return None
+
+
+def probe(path: str):
+    r = run([CFG.ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path], 90)
+    if r is None or r.returncode != 0:
+        return None
+    try:
+        d = json.loads(r.stdout or b"{}")
+    except ValueError:
+        return None
+    streams = d.get("streams") or []
+    fmt = d.get("format") or {}
+    vs = [s for s in streams if s.get("codec_type") == "video"
+          and not (s.get("disposition") or {}).get("attached_pic")]
+    aus = [s for s in streams if s.get("codec_type") == "audio"]
+    v = vs[0] if vs else {}
+
+    def fnum(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return None
+
+    duration = fnum(fmt.get("duration")) or fnum(v.get("duration"))
+    w, h = v.get("width"), v.get("height")
+    rot = 0
+    for sd in v.get("side_data_list") or []:
+        if "rotation" in sd:
+            rot = int(fnum(sd["rotation"]) or 0)
+    rot = rot or int(fnum((v.get("tags") or {}).get("rotate")) or 0)
+    if w and h and abs(rot) % 180 == 90:
+        w, h = h, w
+    br = fnum(fmt.get("bit_rate"))
+    return {
+        "duration": duration, "width": w, "height": h,
+        "vcodec": v.get("codec_name"), "acodec": aus[0].get("codec_name") if aus else None,
+        "pix_fmt": v.get("pix_fmt"), "bitrate": int(br) if br else None,
+    }
+
+
+def _scale_pad(w, h):
+    return (f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+
+
+def grab_frame(path: str, t: float, out: str) -> bool:
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    tmp = out + ".tmp"
+    for ts in ([t, 0.0] if t > 0 else [0.0]):
+        cmd = [CFG.ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y"]
+        if ts > 0:
+            cmd += ["-ss", f"{ts:.3f}"]
+        cmd += ["-i", path, "-map", "0:v:0", "-frames:v", "1", "-vf", _scale_pad(THUMB_W, THUMB_H),
+                "-q:v", "3", "-f", "image2", tmp]
+        r = run(cmd, 120)
+        if r is not None and r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, out)
+            return True
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    return False
+
+
+def make_sprite(path: str, duration: float, out: str) -> bool:
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    tmp = out + ".tmp"
+    n = SPRITE_FRAMES
+    cmd = [CFG.ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y"]
+    for i in range(n):
+        cmd += ["-ss", f"{duration * (i + 0.5) / n:.3f}", "-i", path]
+    parts = [f"[{i}:v:0]trim=end_frame=1,{_scale_pad(SPRITE_W, SPRITE_H)}[v{i}]" for i in range(n)]
+    parts.append("".join(f"[v{i}]" for i in range(n)) + f"hstack=inputs={n}[out]")
+    cmd += ["-filter_complex", ";".join(parts), "-map", "[out]", "-frames:v", "1",
+            "-q:v", "5", "-f", "image2", tmp]
+    r = run(cmd, 240)
+    if r is not None and r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+        os.replace(tmp, out)
+        return True
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    return False
+
+
+def fingerprint(path: str, size: int):
+    """Cheap content fingerprint so tags survive renames/moves."""
+    try:
+        h = hashlib.sha1(str(size).encode())
+        with open(path, "rb") as f:
+            h.update(f.read(65536))
+            if size > 131072:
+                f.seek(size - 65536)
+                h.update(f.read(65536))
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def direct_playable(row) -> bool:
+    ext = os.path.splitext(row["name"])[1].lower()
+    if ext not in DIRECT_CONTAINERS:
+        return False
+    if row["vcodec"] and row["vcodec"] not in DIRECT_VCODECS:
+        return False
+    if row["acodec"] not in DIRECT_ACODECS:
+        return False
+    if row["vcodec"] == "h264" and row["pix_fmt"] not in (None, "yuv420p", "yuvj420p"):
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# Library: scanning + background thumbnail workers
+# --------------------------------------------------------------------------
+
+class Library:
+    def __init__(self):
+        self.scan_lock = threading.Lock()
+        self.scanning = False
+        self.last_scan = None
+        self.last_scan_secs = None
+        self.q: queue.Queue = queue.Queue()
+        self.inflight: set = set()
+        self.inflight_lock = threading.Lock()
+        self.wake = threading.Event()
+
+    # -- scanning -------------------------------------------------------
+    def walk(self):
+        found = {}
+        for root in CFG.roots:
+            def onerror(e):
+                log.warning("cannot read %s: %s", getattr(e, "filename", "?"), e)
+            for dirpath, dirnames, filenames in os.walk(root, onerror=onerror, followlinks=CFG.follow_symlinks):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS]
+                for fn in filenames:
+                    if fn.startswith("."):
+                        continue
+                    if os.path.splitext(fn)[1].lower() not in VIDEO_EXTS:
+                        continue
+                    p = os.path.join(dirpath, fn)
+                    try:
+                        st = os.stat(p)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                        continue
+                    found[p] = (root, os.path.relpath(p, root), st.st_size, st.st_mtime)
+        return found
+
+    def scan(self) -> bool:
+        if not self.scan_lock.acquire(blocking=False):
+            return False
+        self.scanning = True
+        t0 = time.time()
+        try:
+            self._scan()
+        except Exception:
+            log.exception("scan failed")
+        finally:
+            self.scanning = False
+            self.last_scan = time.time()
+            self.last_scan_secs = round(self.last_scan - t0, 1)
+            self.scan_lock.release()
+        self.enqueue_pending()
+        return True
+
+    def _scan(self):
+        found = self.walk()
+        con = connect()
+        try:
+            existing = {r["path"]: r for r in con.execute("SELECT id, path, size, mtime, missing, fp FROM videos")}
+            gone = {p: r for p, r in existing.items() if p not in found and not r["missing"]}
+            by_fp = {}
+            for r in existing.values():
+                if r["fp"] and (r["missing"] or r["path"] in gone):
+                    by_fp.setdefault(r["fp"], []).append(r)
+
+            # Fingerprint new/changed files before opening the write transaction.
+            new, changed = [], []
+            for p, info in found.items():
+                r = existing.get(p)
+                if r is None:
+                    new.append((p, info, fingerprint(p, info[2])))
+                elif r["size"] != info[2] or abs(r["mtime"] - info[3]) > 1:
+                    changed.append((p, info, fingerprint(p, info[2]), r["id"]))
+
+            now = time.time()
+            n_new = n_moved = n_back = 0
+            with con:
+                for p, (root, rel, size, mtime), fp in new:
+                    cand = by_fp.get(fp) if fp else None
+                    name = os.path.basename(p)
+                    if cand:
+                        old = cand.pop(0)
+                        con.execute("UPDATE videos SET path=?, root=?, rel=?, name=?, mtime=?, missing=0 WHERE id=?",
+                                    (p, root, rel, name, mtime, old["id"]))
+                        gone.pop(old["path"], None)
+                        n_moved += 1
+                    else:
+                        con.execute("INSERT INTO videos(path, root, rel, name, size, mtime, fp, added) "
+                                    "VALUES(?,?,?,?,?,?,?,?)", (p, root, rel, name, size, mtime, fp, now))
+                        n_new += 1
+                for p, (root, rel, size, mtime), fp, vid in changed:
+                    con.execute("UPDATE videos SET size=?, mtime=?, fp=?, state=0, missing=0 WHERE id=?",
+                                (size, mtime, fp, vid))
+                for p, r in existing.items():
+                    if p in found and r["missing"]:
+                        con.execute("UPDATE videos SET missing=0 WHERE id=?", (r["id"],))
+                        n_back += 1
+                for r in gone.values():
+                    con.execute("UPDATE videos SET missing=1 WHERE id=?", (r["id"],))
+            log.info("scan: %d files | %d new, %d changed, %d moved, %d reappeared, %d missing",
+                     len(found), n_new, len(changed), n_moved, n_back, len(gone))
+        finally:
+            con.close()
+
+    def scan_loop(self):
+        while True:
+            self.scan()
+            if not CFG.rescan_minutes:
+                return
+            self.wake.wait(CFG.rescan_minutes * 60)
+            self.wake.clear()
+
+    def rescan_async(self) -> bool:
+        if self.scanning:
+            return False
+        threading.Thread(target=self.scan, daemon=True).start()
+        return True
+
+    # -- processing -----------------------------------------------------
+    def enqueue_pending(self):
+        con = connect()
+        try:
+            ids = [r[0] for r in con.execute(
+                "SELECT id FROM videos WHERE state=0 AND missing=0 ORDER BY added DESC, id DESC")]
+        finally:
+            con.close()
+        with self.inflight_lock:
+            for i in ids:
+                if i not in self.inflight:
+                    self.inflight.add(i)
+                    self.q.put(i)
+
+    def worker(self):
+        con = connect()
+        while True:
+            vid = self.q.get()
+            try:
+                self.process(con, vid)
+            except Exception:
+                log.exception("processing video %s failed", vid)
+            finally:
+                with self.inflight_lock:
+                    self.inflight.discard(vid)
+
+    def process(self, con, vid):
+        row = con.execute("SELECT * FROM videos WHERE id=?", (vid,)).fetchone()
+        if not row or row["missing"] or row["state"] != 0:
+            return
+        path = row["path"]
+        info = probe(path) or {}
+        dur = info.get("duration") or 0
+        ok = bool(info.get("vcodec")) and grab_frame(path, min(dur * 0.2, max(dur - 1, 0)) if dur else 3, thumb_path(vid))
+        sprite = bool(ok and CFG.sprites and dur and dur > 2 and make_sprite(path, dur, sprite_path(vid)))
+        with con:
+            con.execute(
+                "UPDATE videos SET state=?, thumb_v=?, has_sprite=?, duration=?, width=?, height=?, "
+                "vcodec=?, acodec=?, pix_fmt=?, bitrate=? WHERE id=?",
+                (1 if ok else 2, int(time.time()), int(sprite), info.get("duration"), info.get("width"),
+                 info.get("height"), info.get("vcodec"), info.get("acodec"), info.get("pix_fmt"),
+                 info.get("bitrate"), vid))
+        log.debug("processed %s (%s)", row["rel"], "ok" if ok else "failed")
+
+    def start(self):
+        for i in range(max(1, CFG.workers)):
+            threading.Thread(target=self.worker, name=f"worker-{i}", daemon=True).start()
+        threading.Thread(target=self.scan_loop, name="scanner", daemon=True).start()
+
+
+LIB = Library()
+
+
+# --------------------------------------------------------------------------
+# Search
+# --------------------------------------------------------------------------
+
+def norm_tag(s: str) -> str:
+    s = s.strip().lstrip("#").strip().lower()
+    s = re.sub(r"\s+", "-", s)
+    s = s.replace(",", "")
+    return s[:64]
+
+
+def like_escape(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def tokenize(q: str):
+    try:
+        return shlex.split(q)
+    except ValueError:
+        return q.split()
+
+
+_DUR_RX = re.compile(r"dur(>=|<=|>|<)(\d+(?:\.\d+)?)([smh]?)", re.I)
+_HAS_TAG = "EXISTS (SELECT 1 FROM video_tags vt JOIN tags t ON t.id=vt.tag_id WHERE vt.video_id=v.id AND t.name {op} ?{esc})"
+
+
+def build_filter(q: str, include_hidden: bool = False):
+    where, params = ["v.missing=0"], []
+    if not include_hidden:
+        hc, hp = hidden_clause()
+        if hc:
+            where.append(hc)
+            params += hp
+    for tok in tokenize(q or ""):
+        neg = False
+        if tok.startswith("-") and len(tok) > 1:
+            neg, tok = True, tok[1:]
+        low = tok.lower()
+        m = _DUR_RX.fullmatch(low)
+        if low.startswith("tag:") or tok.startswith("#"):
+            name = norm_tag(tok[4:] if low.startswith("tag:") else tok[1:])
+            if not name:
+                continue
+            clause = _HAS_TAG.format(op="=", esc="")
+            params.append(name)
+        elif low.startswith(("folder:", "in:")):
+            f = tok.split(":", 1)[1].strip("/")
+            if not f:
+                continue
+            clause = "(v.rel LIKE ? ESCAPE '\\' OR v.rel LIKE ? ESCAPE '\\')"
+            params += [like_escape(f) + "/%", "%/" + like_escape(f) + "/%"]
+        elif low == "is:untagged":
+            clause = "NOT EXISTS (SELECT 1 FROM video_tags vt WHERE vt.video_id=v.id)"
+        elif low in ("is:new", "is:unwatched"):
+            clause = "v.views=0"
+        elif low == "is:watched":
+            clause = "v.views>0"
+        elif low == "is:broken":
+            clause = "v.state=2"
+        elif m:
+            mult = {"": 60, "s": 1, "m": 60, "h": 3600}[m.group(3)]
+            clause = f"v.duration {m.group(1)} ?"
+            params.append(float(m.group(2)) * mult)
+        else:
+            pat = "%" + like_escape(tok) + "%"
+            clause = "(v.rel LIKE ? ESCAPE '\\' OR " + _HAS_TAG.format(op="LIKE", esc=" ESCAPE '\\'") + ")"
+            params += [pat, pat]
+        where.append(f"NOT {clause}" if neg else clause)
+    return " AND ".join(where), params
+
+
+SORTS = {
+    "added": "v.added DESC, v.id DESC",
+    "date": "v.mtime DESC, v.id DESC",
+    "date_asc": "v.mtime ASC, v.id ASC",
+    "name": "v.name COLLATE NOCASE ASC, v.id",
+    "name_desc": "v.name COLLATE NOCASE DESC, v.id",
+    "duration": "v.duration DESC, v.id",
+    "duration_asc": "v.duration IS NULL, v.duration ASC, v.id",
+    "size": "v.size DESC, v.id",
+    "views": "v.views DESC, v.last_viewed DESC, v.id",
+    "recent": "v.last_viewed IS NULL, v.last_viewed DESC, v.id",
+    "folder": "v.rel COLLATE NOCASE ASC, v.id",
+}
+
+LIST_COLS = ("v.id, v.name, v.rel, v.duration, v.width, v.height, v.size, v.mtime, v.state, v.thumb_v, "
+             "v.has_sprite, v.views, (SELECT group_concat(t.name, char(31)) FROM video_tags vt "
+             "JOIN tags t ON t.id=vt.tag_id WHERE vt.video_id=v.id) AS tags")
+
+
+def item(r) -> dict:
+    tags = sorted(r["tags"].split("\x1f")) if r["tags"] else []
+    return {
+        "id": r["id"], "name": r["name"], "rel": r["rel"], "duration": r["duration"],
+        "width": r["width"], "height": r["height"], "size": r["size"], "mtime": r["mtime"],
+        "state": r["state"], "views": r["views"], "tags": tags,
+        "thumb": f"/thumbs/{r['id']}.jpg?v={r['thumb_v']}" if r["state"] == 1 else None,
+        "sprite": f"/sprites/{r['id']}.jpg?v={r['thumb_v']}" if r["has_sprite"] else None,
+    }
+
+
+def video_tags(con, vid):
+    return [r[0] for r in con.execute(
+        "SELECT t.name FROM video_tags vt JOIN tags t ON t.id=vt.tag_id WHERE vt.video_id=? ORDER BY t.name", (vid,))]
+
+
+def ensure_tag(con, name) -> int:
+    con.execute("INSERT OR IGNORE INTO tags(name) VALUES(?)", (name,))
+    return con.execute("SELECT id FROM tags WHERE name=?", (name,)).fetchone()[0]
+
+
+def drop_orphan_tags(con):
+    con.execute("DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM video_tags)")
+
+
+def parse_tags(value) -> list:
+    if isinstance(value, str):
+        value = [value]
+    out = []
+    for item_ in value or []:
+        for t in str(item_).split(","):
+            n = norm_tag(t)
+            if n and n not in out:
+                out.append(n)
+    return out
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+class ApiError(Exception):
+    def __init__(self, status, msg):
+        super().__init__(msg)
+        self.status, self.msg = status, msg
+
+
+ROUTES = []
+
+
+def route(method, pattern):
+    def deco(fn):
+        ROUTES.append((method, re.compile(pattern), fn))
+        return fn
+    return deco
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"VidShelf/{__version__}"
+    protocol_version = "HTTP/1.1"
+    timeout = 300
+
+    # -- plumbing -------------------------------------------------------
+    def log_message(self, fmt, *args):
+        log.debug("%s - %s", self.address_string(), fmt % args)
+
+    def do_GET(self):
+        self.head = False
+        self.dispatch("GET")
+
+    def do_HEAD(self):
+        self.head = True
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.head = False
+        self.dispatch("POST")
+
+    def do_DELETE(self):
+        self.head = False
+        self.dispatch("DELETE")
+
+    def authorized(self) -> bool:
+        if not CFG.password:
+            return True
+        h = self.headers.get("Authorization", "")
+        if not h.startswith("Basic "):
+            return False
+        try:
+            user, _, pw = base64.b64decode(h[6:]).decode("utf-8").partition(":")
+        except Exception:
+            return False
+        ok = hmac.compare_digest(pw.encode(), CFG.password.encode())
+        if CFG.user:
+            ok = hmac.compare_digest(user.encode(), CFG.user.encode()) and ok
+        return ok
+
+    def dispatch(self, method):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1_000_000:
+            self.send_error(413)
+            return
+        self.body = self.rfile.read(n) if n else b""
+        parts = urllib.parse.urlsplit(self.path)
+        self.query = urllib.parse.parse_qs(parts.query)
+        path = urllib.parse.unquote(parts.path)
+        if not self.authorized():
+            body = b"Authentication required"
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="VidShelf", charset="UTF-8"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not self.head:
+                self.wfile.write(body)
+            return
+        self.con = None
+        try:
+            for m, rx, fn in ROUTES:
+                if m != method:
+                    continue
+                mt = rx.fullmatch(path)
+                if mt:
+                    try:
+                        fn(self, *mt.groups())
+                    except ApiError as e:
+                        self.send_json({"error": e.msg}, e.status)
+                    except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                        self.close_connection = True
+                    except Exception:
+                        log.exception("error handling %s %s", method, self.path)
+                        self.close_connection = True
+                        try:
+                            self.send_json({"error": "internal error"}, 500)
+                        except Exception:
+                            pass
+                    return
+            self.send_json({"error": "not found"}, 404)
+        finally:
+            if self.con is not None:
+                self.con.close()
+
+    def db(self) -> sqlite3.Connection:
+        if self.con is None:
+            self.con = connect()
+        return self.con
+
+    def arg(self, name, default=None):
+        v = self.query.get(name)
+        return v[0] if v else default
+
+    def json_body(self) -> dict:
+        try:
+            d = json.loads(self.body or b"{}")
+        except ValueError:
+            raise ApiError(400, "invalid JSON")
+        if not isinstance(d, dict):
+            raise ApiError(400, "expected an object")
+        return d
+
+    def send_bytes(self, body: bytes, ctype: str, status=200, cache="no-cache", extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if not self.head:
+            self.wfile.write(body)
+
+    def send_json(self, obj, status=200):
+        self.send_bytes(json.dumps(obj, separators=(",", ":")).encode(), "application/json", status, "no-store")
+
+    def send_file(self, path, ctype, cache="no-cache", disposition=None):
+        try:
+            f = open(path, "rb")
+        except OSError:
+            raise ApiError(404, "file not found")
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            start, end, status = 0, size - 1, 200
+            rng = self.headers.get("Range")
+            if rng:
+                m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", rng)
+                if m and (m.group(1) or m.group(2)):
+                    if m.group(1):
+                        start = int(m.group(1))
+                        end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+                    else:
+                        start, end = max(0, size - int(m.group(2))), size - 1
+                    if start > end or start >= size:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    status = 206
+            length = end - start + 1
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", cache)
+            if disposition:
+                self.send_header("Content-Disposition", disposition)
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            if self.head:
+                return
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(262144, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    def video_row(self, vid):
+        row = self.db().execute("SELECT * FROM videos WHERE id=?", (int(vid),)).fetchone()
+        if not row:
+            raise ApiError(404, "no such video")
+        return row
+
+
+# -- static ---------------------------------------------------------------
+
+@route("GET", r"/")
+def r_index(h):
+    h.send_file(os.path.join(STATIC_DIR, "index.html"), STATIC_MIME[".html"])
+
+
+@route("GET", r"/static/([A-Za-z0-9_.\-]+)")
+def r_static(h, name):
+    p = os.path.join(STATIC_DIR, name)
+    if not os.path.isfile(p):
+        raise ApiError(404, "not found")
+    h.send_file(p, STATIC_MIME.get(os.path.splitext(name)[1], "application/octet-stream"))
+
+
+@route("GET", r"/thumbs/(\d+)\.jpg")
+def r_thumb(h, vid):
+    h.send_file(thumb_path(int(vid)), "image/jpeg", "public, max-age=31536000, immutable")
+
+
+@route("GET", r"/sprites/(\d+)\.jpg")
+def r_sprite(h, vid):
+    h.send_file(sprite_path(int(vid)), "image/jpeg", "public, max-age=31536000, immutable")
+
+
+# -- media ----------------------------------------------------------------
+
+def _check_in_roots(path):
+    if not any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in CFG.roots):
+        raise ApiError(403, "outside media roots")
+
+
+@route("GET", r"/media/(\d+)(?:/.*)?")
+def r_media(h, vid):
+    row = h.video_row(vid)
+    _check_in_roots(row["path"])
+    ext = os.path.splitext(row["name"])[1].lower()
+    disp = None
+    if h.arg("dl"):
+        disp = "attachment; filename*=UTF-8''" + urllib.parse.quote(row["name"])
+    h.send_file(row["path"], MIME.get(ext, "application/octet-stream"), "private, max-age=3600", disp)
+
+
+@route("GET", r"/stream/(\d+)")
+def r_stream(h, vid):
+    """On-the-fly transcode to fragmented MP4 for formats browsers can't play."""
+    row = h.video_row(vid)
+    _check_in_roots(row["path"])
+    try:
+        t = max(0.0, float(h.arg("t", "0")))
+    except ValueError:
+        t = 0.0
+    cmd = [CFG.ffmpeg, "-nostdin", "-hide_banner", "-v", "error"]
+    if t > 0:
+        cmd += ["-ss", f"{t:.3f}"]
+    cmd += ["-i", row["path"], "-map", "0:v:0?", "-map", "0:a:0?", "-sn", "-dn"]
+    force = h.arg("encode") == "1"
+    if row["vcodec"] == "h264" and row["pix_fmt"] in (None, "yuv420p", "yuvj420p") and not force:
+        cmd += ["-c:v", "copy"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", CFG.preset, "-crf", str(CFG.crf), "-pix_fmt", "yuv420p"]
+        w, hh = row["width"], row["height"]
+        if w and hh and max(w, hh) > CFG.max_dim:
+            s = CFG.max_dim / max(w, hh)
+            cmd += ["-vf", f"scale={int(w * s) // 2 * 2}:{int(hh * s) // 2 * 2}"]
+        else:
+            cmd += ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
+    cmd += ["-c:a", "aac", "-b:a", "160k", "-ac", "2",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"]
+
+    h.send_response(200)
+    h.send_header("Content-Type", "video/mp4")
+    h.send_header("Cache-Control", "no-store")
+    h.send_header("Connection", "close")
+    h.end_headers()
+    h.close_connection = True
+    if h.head:
+        return
+    h.connection.settimeout(900)  # paused players stop reading; give them a while
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    log.debug("transcode start %s t=%.1f", row["rel"], t)
+    try:
+        fd = proc.stdout.fileno()
+        while True:
+            chunk = os.read(fd, 262144)
+            if not chunk:
+                break
+            h.wfile.write(chunk)
+    except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+        pass
+    finally:
+        proc.kill()
+        proc.wait()
+        log.debug("transcode end %s", row["rel"])
+
+
+# -- API ------------------------------------------------------------------
+
+@route("GET", r"/api/videos")
+def r_list(h):
+    where, params = build_filter(h.arg("q", ""))
+    sort = h.arg("sort", "added")
+    try:
+        limit = max(1, min(500, int(h.arg("limit", "60"))))
+        offset = max(0, int(h.arg("offset", "0")))
+        seed = int(h.arg("seed", "7919")) % 4000000000 + 1000003
+    except ValueError:
+        raise ApiError(400, "bad number")
+    if sort == "random":
+        order, oparams = "(v.id * ?) % 4294967291, v.id", [seed]
+    else:
+        order, oparams = SORTS.get(sort, SORTS["added"]), []
+    con = h.db()
+    total = con.execute(f"SELECT COUNT(*) FROM videos v WHERE {where}", params).fetchone()[0]
+    rows = con.execute(f"SELECT {LIST_COLS} FROM videos v WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+                       params + oparams + [limit, offset]).fetchall()
+    h.send_json({"total": total, "items": [item(r) for r in rows]})
+
+
+@route("GET", r"/api/videos/(\d+)")
+def r_video(h, vid):
+    row = h.db().execute(f"SELECT {LIST_COLS}, v.vcodec, v.acodec, v.pix_fmt, v.bitrate, v.root, v.missing, "
+                         f"v.last_viewed, v.added FROM videos v WHERE v.id=?", (int(vid),)).fetchone()
+    if not row:
+        raise ApiError(404, "no such video")
+    d = item(row)
+    d.update({
+        "vcodec": row["vcodec"], "acodec": row["acodec"], "pix_fmt": row["pix_fmt"], "bitrate": row["bitrate"],
+        "root": row["root"], "missing": bool(row["missing"]), "last_viewed": row["last_viewed"], "added": row["added"],
+        "folder": os.path.dirname(row["rel"]),
+        "play": "direct" if direct_playable(row) else "transcode",
+        "media": f"/media/{row['id']}/" + urllib.parse.quote(row["name"]),
+        "stream": f"/stream/{row['id']}",
+    })
+    h.send_json(d)
+
+
+@route("GET", r"/api/thumbs")
+def r_thumbs(h):
+    ids = [int(x) for x in (h.arg("ids", "") or "").split(",") if x.isdigit()][:500]
+    if not ids:
+        return h.send_json({"items": []})
+    rows = h.db().execute(f"SELECT {LIST_COLS} FROM videos v WHERE v.id IN ({','.join('?' * len(ids))})",
+                          ids).fetchall()
+    h.send_json({"items": [item(r) for r in rows if r["state"] != 0]})
+
+
+@route("GET", r"/api/random")
+def r_random(h):
+    where, params = build_filter(h.arg("q", ""))
+    exclude = h.arg("exclude")
+    if exclude and exclude.isdigit():
+        where += " AND v.id != ?"
+        params.append(int(exclude))
+    con = h.db()
+    n = con.execute(f"SELECT COUNT(*) FROM videos v WHERE {where}", params).fetchone()[0]
+    if not n:
+        raise ApiError(404, "nothing matches")
+    import random
+    row = con.execute(f"SELECT v.id FROM videos v WHERE {where} LIMIT 1 OFFSET ?",
+                      params + [random.randrange(n)]).fetchone()
+    h.send_json({"id": row[0]})
+
+
+@route("POST", r"/api/videos/(\d+)/tags")
+def r_add_tags(h, vid):
+    vid = h.video_row(vid)["id"]
+    tags = parse_tags(h.json_body().get("tags"))
+    con = h.db()
+    with con:
+        for t in tags:
+            con.execute("INSERT OR IGNORE INTO video_tags(video_id, tag_id) VALUES(?,?)", (vid, ensure_tag(con, t)))
+    h.send_json({"tags": video_tags(con, vid)})
+
+
+@route("DELETE", r"/api/videos/(\d+)/tags")
+def r_remove_tag(h, vid):
+    vid = h.video_row(vid)["id"]
+    name = norm_tag(h.arg("tag", ""))
+    con = h.db()
+    with con:
+        con.execute("DELETE FROM video_tags WHERE video_id=? AND tag_id=(SELECT id FROM tags WHERE name=?)",
+                    (vid, name))
+        drop_orphan_tags(con)
+    h.send_json({"tags": video_tags(con, vid)})
+
+
+@route("POST", r"/api/bulk/tags")
+def r_bulk(h):
+    body = h.json_body()
+    ids = [int(i) for i in body.get("ids") or [] if str(i).isdigit()]
+    add, remove = parse_tags(body.get("add")), parse_tags(body.get("remove"))
+    con = h.db()
+    with con:
+        for t in add:
+            tid = ensure_tag(con, t)
+            con.executemany("INSERT OR IGNORE INTO video_tags(video_id, tag_id) "
+                            "SELECT id, ? FROM videos WHERE id=?", [(tid, i) for i in ids])
+        for t in remove:
+            con.executemany("DELETE FROM video_tags WHERE video_id=? AND tag_id=(SELECT id FROM tags WHERE name=?)",
+                            [(i, t) for i in ids])
+        drop_orphan_tags(con)
+    h.send_json({"items": {i: video_tags(con, i) for i in ids}})
+
+
+@route("POST", r"/api/videos/(\d+)/view")
+def r_view(h, vid):
+    con = h.db()
+    with con:
+        con.execute("UPDATE videos SET views=views+1, last_viewed=? WHERE id=?", (time.time(), int(vid)))
+    h.send_json({"ok": True})
+
+
+@route("POST", r"/api/videos/(\d+)/thumb")
+def r_set_thumb(h, vid):
+    row = h.video_row(vid)
+    try:
+        t = max(0.0, float(h.json_body().get("t", 0)))
+    except (TypeError, ValueError):
+        raise ApiError(400, "bad time")
+    if not grab_frame(row["path"], t, thumb_path(row["id"])):
+        raise ApiError(500, "could not extract a frame there")
+    v = int(time.time())
+    con = h.db()
+    with con:
+        con.execute("UPDATE videos SET state=1, thumb_v=? WHERE id=?", (v, row["id"]))
+    h.send_json({"thumb": f"/thumbs/{row['id']}.jpg?v={v}"})
+
+
+@route("GET", r"/api/tags")
+def r_tags(h):
+    con = h.db()
+    where, params = build_filter("")
+    rows = con.execute(
+        "SELECT t.name, COUNT(v.id) AS n FROM tags t JOIN video_tags vt ON vt.tag_id=t.id "
+        f"JOIN videos v ON v.id=vt.video_id AND {where} GROUP BY t.id ORDER BY n DESC, t.name", params).fetchall()
+    untagged = con.execute(f"SELECT COUNT(*) FROM videos v WHERE {where} AND NOT EXISTS "
+                           "(SELECT 1 FROM video_tags vt WHERE vt.video_id=v.id)", params).fetchone()[0]
+    h.send_json({"tags": [{"name": r[0], "count": r[1]} for r in rows], "untagged": untagged})
+
+
+@route("POST", r"/api/tags/rename")
+def r_rename_tag(h):
+    body = h.json_body()
+    old, new = norm_tag(str(body.get("from", ""))), norm_tag(str(body.get("to", "")))
+    if not old or not new:
+        raise ApiError(400, "need from and to")
+    con = h.db()
+    with con:
+        row = con.execute("SELECT id FROM tags WHERE name=?", (old,)).fetchone()
+        if not row:
+            raise ApiError(404, "no such tag")
+        nid = ensure_tag(con, new)
+        if nid != row[0]:
+            con.execute("INSERT OR IGNORE INTO video_tags(video_id, tag_id) SELECT video_id, ? FROM video_tags "
+                        "WHERE tag_id=?", (nid, row[0]))
+            con.execute("DELETE FROM tags WHERE id=?", (row[0],))
+    h.send_json({"ok": True, "name": new})
+
+
+@route("POST", r"/api/tags/delete")
+def r_delete_tag(h):
+    name = norm_tag(str(h.json_body().get("name", "")))
+    con = h.db()
+    with con:
+        con.execute("DELETE FROM tags WHERE name=?", (name,))
+    h.send_json({"ok": True})
+
+
+@route("GET", r"/api/status")
+def r_status(h):
+    con = h.db()
+    r = con.execute("SELECT SUM(missing=0), SUM(missing=0 AND state=0), SUM(missing=0 AND state=2), "
+                    "SUM(missing=1) FROM videos").fetchone()
+    where, params = build_filter("")
+    vis = con.execute(f"SELECT COUNT(*), SUM(v.size), SUM(v.duration) FROM videos v WHERE {where}", params).fetchone()
+    h.send_json({
+        "version": __version__, "videos": vis[0] or 0, "hidden": (r[0] or 0) - (vis[0] or 0),
+        "hidden_folders": len(hidden_folders()), "pending": r[1] or 0, "failed": r[2] or 0,
+        "missing": r[3] or 0, "bytes": vis[1] or 0, "seconds": vis[2] or 0,
+        "scanning": LIB.scanning, "last_scan": LIB.last_scan, "last_scan_secs": LIB.last_scan_secs,
+        "roots": CFG.roots,
+    })
+
+
+@route("GET", r"/api/folders")
+def r_folders(h):
+    """Every folder that contains videos (directly or below), as a flat list in tree order."""
+    hidden = set(hidden_folders())
+    counts, direct = {}, {}
+    for root, rel in h.db().execute("SELECT root, rel FROM videos WHERE missing=0"):
+        d = os.path.dirname(os.path.join(root, rel))
+        direct[d] = direct.get(d, 0) + 1
+        while True:
+            counts[d] = counts.get(d, 0) + 1
+            if d == root or len(d) <= len(root):
+                break
+            d = os.path.dirname(d)
+    for r in CFG.roots:
+        counts.setdefault(r, 0)
+    root_of = {}
+    for p in counts:
+        root_of[p] = max((r for r in CFG.roots if p == r or p.startswith(r.rstrip(os.sep) + os.sep)), key=len)
+    out = []
+    for p in sorted(counts, key=lambda x: [c.lower() for c in x.split(os.sep)]):
+        root = root_of[p]
+        rel = os.path.relpath(p, root)
+        rel = "" if rel == "." else rel
+        anc = p
+        under_hidden = False
+        while anc != root and len(anc) > len(root):
+            anc = os.path.dirname(anc)
+            if anc in hidden:
+                under_hidden = True
+                break
+        out.append({
+            "path": p, "root": root, "rel": rel,
+            "name": os.path.basename(p) if rel else (os.path.basename(root.rstrip(os.sep)) or root),
+            "depth": rel.count(os.sep) + 1 if rel else 0,
+            "count": counts[p], "direct": direct.get(p, 0),
+            "hidden": p in hidden, "parent_hidden": under_hidden,
+        })
+    h.send_json({"folders": out, "roots": CFG.roots, "hidden": sorted(hidden)})
+
+
+@route("POST", r"/api/folders/hidden")
+def r_set_hidden(h):
+    """Body: {"hidden": [paths]} replaces the list, or {"path": p, "hidden": bool} toggles one."""
+    body = h.json_body()
+    current = set(hidden_folders())
+    if isinstance(body.get("hidden"), list):
+        current = set(body["hidden"])
+    elif isinstance(body.get("path"), str):
+        p = os.path.normpath(body["path"])
+        current.add(p) if body.get("hidden") else current.discard(p)
+    else:
+        raise ApiError(400, "need 'hidden' list or 'path'")
+    clean = set()
+    for p in current:
+        if not isinstance(p, str):
+            continue
+        p = os.path.normpath(p)
+        if any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in CFG.roots):
+            clean.add(p)
+    con = h.db()
+    with con:
+        con.execute("INSERT INTO settings(key, value) VALUES('hidden_folders', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(sorted(clean)),))
+    set_hidden_cache(clean)
+    h.send_json({"hidden": hidden_folders()})
+
+
+@route("POST", r"/api/rescan")
+def r_rescan(h):
+    h.send_json({"started": LIB.rescan_async()})
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    env = os.environ.get
+    p = argparse.ArgumentParser(description="VidShelf - browse, tag and play a folder of videos in your browser.")
+    p.add_argument("--media", "-m", action="append",
+                   help="Folder with videos (repeatable). Env: VIDSHELF_MEDIA (separate several with ':')")
+    p.add_argument("--data", "-d", default=env("VIDSHELF_DATA", "./vidshelf-data"),
+                   help="Where the database and thumbnails go (default ./vidshelf-data)")
+    p.add_argument("--host", default=env("VIDSHELF_HOST", "0.0.0.0"))
+    p.add_argument("--port", "-p", type=int, default=int(env("VIDSHELF_PORT", "8642")))
+    p.add_argument("--password", default=env("VIDSHELF_PASSWORD", ""),
+                   help="Require this password (HTTP basic auth). Env: VIDSHELF_PASSWORD")
+    p.add_argument("--user", default=env("VIDSHELF_USER", ""), help="Also require this user name")
+    p.add_argument("--workers", type=int, default=int(env("VIDSHELF_WORKERS", "2")),
+                   help="Parallel thumbnail jobs (default 2)")
+    p.add_argument("--rescan-minutes", type=float, default=float(env("VIDSHELF_RESCAN_MINUTES", "30")),
+                   help="Rescan interval, 0 = only at startup / on demand (default 30)")
+    p.add_argument("--no-sprites", action="store_true", default=env("VIDSHELF_NO_SPRITES") == "1",
+                   help="Skip hover-preview strips (faster first scan)")
+    p.add_argument("--follow-symlinks", action="store_true", default=env("VIDSHELF_FOLLOW_SYMLINKS") == "1")
+    p.add_argument("--ffmpeg", default=env("VIDSHELF_FFMPEG", "ffmpeg"))
+    p.add_argument("--ffprobe", default=env("VIDSHELF_FFPROBE", "ffprobe"))
+    p.add_argument("--preset", default=env("VIDSHELF_PRESET", "veryfast"), help="x264 preset for transcoding")
+    p.add_argument("--crf", type=int, default=int(env("VIDSHELF_CRF", "23")), help="x264 CRF for transcoding")
+    p.add_argument("--max-dim", type=int, default=int(env("VIDSHELF_MAX_DIM", "1920")),
+                   help="Downscale transcodes so the long side is at most this (default 1920)")
+    p.add_argument("--verbose", "-v", action="store_true")
+    a = p.parse_args(argv)
+
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+
+    media = a.media or [x for x in (env("VIDSHELF_MEDIA") or "").split(":") if x]
+    if not media:
+        p.error("give at least one --media folder (or set VIDSHELF_MEDIA)")
+    roots = []
+    for m in media:
+        r = os.path.abspath(os.path.expanduser(m))
+        if not os.path.isdir(r):
+            p.error(f"not a folder: {m}")
+        roots.append(r)
+    for tool in (a.ffmpeg, a.ffprobe):
+        if not shutil.which(tool):
+            p.error(f"'{tool}' not found - install ffmpeg (e.g. apt install ffmpeg)")
+
+    CFG.roots = roots
+    CFG.data = os.path.abspath(os.path.expanduser(a.data))
+    CFG.db_path = os.path.join(CFG.data, "vidshelf.db")
+    CFG.password, CFG.user = a.password, a.user
+    CFG.workers, CFG.rescan_minutes = a.workers, a.rescan_minutes
+    CFG.sprites, CFG.follow_symlinks = not a.no_sprites, a.follow_symlinks
+    CFG.ffmpeg, CFG.ffprobe = a.ffmpeg, a.ffprobe
+    CFG.preset, CFG.crf, CFG.max_dim = a.preset, a.crf, a.max_dim
+
+    os.makedirs(CFG.data, exist_ok=True)
+    init_db()
+    LIB.start()
+
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    srv.daemon_threads = True
+    log.info("VidShelf %s serving %s on http://%s:%d/%s", __version__, ", ".join(roots),
+             a.host if a.host not in ("0.0.0.0", "::") else "localhost", a.port,
+             "  (password protected)" if CFG.password else "")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
