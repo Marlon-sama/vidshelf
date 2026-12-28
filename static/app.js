@@ -62,6 +62,7 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem("vidshelf." + k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } },
   set(k, v) { try { localStorage.setItem("vidshelf." + k, JSON.stringify(v)); } catch (_) { /* ignore */ } },
 };
+const baseName = (n) => n.replace(/(.)\.[^.\s]+$/, "$1");   // title without the file extension
 const splitTags = (s) => s.split(",").map((t) => t.trim()).filter(Boolean);
 const quoteTok = (t) => (/\s/.test(t) ? `"${t}"` : t);
 
@@ -151,7 +152,7 @@ function cardInner(v) {
   return `<div class="thumb">${thumb}<div class="scrub"></div><div class="scrub-bar"></div>
       ${v.duration ? `<span class="dur">${fmtDur(v.duration)}</span>` : ""}
       ${v.views ? "" : '<span class="newdot" title="Not watched yet"></span>'}<span class="check">✓</span></div>
-    <div class="cinfo"><div class="cname" title="${esc(v.rel)}">${esc(v.name)}</div>
+    <div class="cinfo"><div class="cname" title="${esc(v.rel)}">${esc(baseName(v.name))}</div>
       ${v.tags.length ? `<div class="ctags">${v.tags.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}</div>`;
 }
 function cardEl(v) {
@@ -168,6 +169,7 @@ function refreshCard(v) {
 
 // clicks
 els.grid.addEventListener("click", (e) => {
+  if (Date.now() < ctx.mute) return;   // finger lifted after a long press
   const card = e.target.closest(".card"); if (!card) return;
   const id = +card.dataset.id;
   if (state.selecting || e.ctrlKey || e.metaKey || e.shiftKey) {
@@ -528,11 +530,12 @@ function seekBy(d) {
 
 function renderPlayerInfo() {
   const v = state.cur;
-  els.pTitle.textContent = v.name;
+  els.pTitle.textContent = baseName(v.name); els.pTitle.title = v.name;
   els.pFolder.textContent = v.folder ? "📁 " + v.folder : "📁 (top folder)";
   els.pFolder.onclick = (e) => { e.preventDefault(); if (!v.folder) return; closePlayer(); setQuery(`folder:${quoteTok(v.folder)}`); };
   const rows = [
     ["Length", fmtDur(v.duration)],
+    ["Format", (v.name.match(/\.([^.]+)$/) || ["", ""])[1].toUpperCase()],
     ["Resolution", v.width ? `${v.width}×${v.height}` : ""],
     ["Video", v.vcodec ? v.vcodec.toUpperCase() + (v.pix_fmt && /10/.test(v.pix_fmt) ? " 10-bit" : "") : ""],
     ["Audio", v.acodec ? v.acodec.toUpperCase() : "none"],
@@ -636,6 +639,142 @@ acct.form.addEventListener("submit", async (e) => {
     f.reset(); acct.dlg.close(); toast("Login updated. Other devices were logged out.");
   } catch (err) { fail(err.message); }
 });
+
+// ---------- right-click menu ----------
+// Shift + right-click still opens the browser's own menu.
+const ctx = { el: $("#ctxMenu"), items: [], mute: 0, press: 0 };
+const mediaUrl = (v) => `/media/${v.id}/${encodeURIComponent(v.name)}`;
+const videoLink = (v) => `${location.origin}${location.pathname}#v=${v.id}`;
+const folderOf = (v) => v.rel.split("/").slice(0, -1).join("/");
+async function download(list) {
+  if (list.length > 1) toast(`Downloading ${list.length} videos. Your browser may ask for permission first.`, 5000);
+  for (const v of list) {
+    const a = document.createElement("a");
+    a.href = mediaUrl(v) + "?dl=1"; a.download = v.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    if (list.length > 1) await sleep(600);
+  }
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch (_) {   // the clipboard API only exists on HTTPS
+    const t = document.createElement("textarea");
+    t.value = text; t.style.cssText = "position:fixed;opacity:0"; document.body.appendChild(t); t.select();
+    const ok = document.execCommand("copy"); t.remove();
+    if (!ok) return toast("Couldn't copy the link");
+  }
+  toast("Link copied");
+}
+async function setWatched(list, watched) {
+  try {
+    await api("/api/bulk/watched", { method: "POST", body: { ids: list.map((v) => v.id), watched } });
+    list.forEach((v) => { v.views = watched ? Math.max(1, v.views) : 0; refreshCard(v); });
+    updateFilters();
+  } catch (e) { toast(e.message); }
+}
+function tagVideos(list) {
+  if (!state.selecting) setSelecting(true);
+  list.forEach((v) => toggleSelect(v.id, true));
+  els.bulkTag.focus();
+}
+function cardMenu(v) {
+  const many = state.selecting && state.selected.has(v.id) && state.selected.size > 1;
+  if (many) {
+    const list = state.items.filter((x) => state.selected.has(x.id)), n = list.length;
+    return [
+      { head: `${n} videos selected` },
+      { label: `Download ${n} videos`, run: () => download(list) },
+      { label: "Add or remove tags…", run: () => tagVideos(list) },
+      "-",
+      { label: "Mark as watched", run: () => setWatched(list, true) },
+      { label: "Mark as not watched", run: () => setWatched(list, false) },
+      "-",
+      { label: "Clear selection", run: () => setSelecting(false) },
+    ];
+  }
+  const folder = folderOf(v);
+  return [
+    { label: "Play", run: () => openPlayer(v.id) },
+    { label: "Open in new tab", run: () => window.open(videoLink(v), "_blank") },
+    "-",
+    { label: "Download", run: () => download([v]) },
+    { label: "Copy link", run: () => copyText(videoLink(v)) },
+    "-",
+    { label: "Add or remove tags…", run: () => tagVideos([v]) },
+    v.views ? { label: "Mark as not watched", run: () => setWatched([v], false) } : { label: "Mark as watched", run: () => setWatched([v], true) },
+    { label: state.selected.has(v.id) ? "Deselect" : "Select", run: () => { if (!state.selecting) setSelecting(true); toggleSelect(v.id); state.lastClicked = v.id; } },
+    folder && "-",
+    folder && { label: "Show this folder", run: () => setQuery(`folder:${quoteTok(folder)}`) },
+  ].filter(Boolean);
+}
+function playerMenu(v) {
+  const vid = els.video;
+  return [
+    { label: vid.paused ? "Play" : "Pause", run: () => (vid.paused ? vid.play().catch(() => {}) : vid.pause()) },
+    state.mode === "direct" && { label: "Loop", on: vid.loop, run: () => { vid.loop = !vid.loop; } },
+    document.pictureInPictureEnabled && { label: "Picture in picture", run: () => vid.requestPictureInPicture().catch(() => toast("Not available for this video yet")) },
+    "-",
+    { label: "Download", run: () => download([v]) },
+    { label: "Copy link", run: () => copyText(videoLink(v)) },
+    { label: "Use frame as thumbnail", run: () => $("#pThumb").click() },
+  ].filter(Boolean);
+}
+function openMenu(x, y, items) {
+  ctx.items = items;
+  ctx.el.innerHTML = items.map((m, i) => m === "-" ? "<hr>" : m.head ? `<div class="ctx-head">${esc(m.head)}</div>`
+    : `<button role="${m.on === undefined ? "menuitem" : "menuitemcheckbox"}"${m.on === undefined ? "" : ` aria-checked="${m.on}"`} data-i="${i}">${esc(m.label)}${m.on ? "<i>✓</i>" : ""}</button>`).join("");
+  ctx.el.hidden = false;
+  const r = ctx.el.getBoundingClientRect();
+  ctx.el.style.left = Math.max(8, Math.min(x, innerWidth - r.width - 8)) + "px";
+  ctx.el.style.top = Math.max(8, Math.min(y, innerHeight - r.height - 8)) + "px";
+}
+function closeMenu() { ctx.el.hidden = true; }
+ctx.el.addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b || Date.now() < ctx.mute) return;
+  closeMenu(); ctx.items[+b.dataset.i].run();
+});
+ctx.el.addEventListener("contextmenu", (e) => e.preventDefault());
+els.grid.addEventListener("contextmenu", (e) => {
+  const card = e.target.closest(".card"); if (!card || e.shiftKey) return;
+  e.preventDefault(); clearTimeout(ctx.press);
+  const v = state.byId.get(+card.dataset.id);
+  if (v && ctx.el.hidden) openMenu(e.clientX, e.clientY, cardMenu(v));
+});
+els.video.addEventListener("contextmenu", (e) => {
+  if (e.shiftKey || !state.cur || document.fullscreenElement) return;
+  e.preventDefault(); openMenu(e.clientX, e.clientY, playerMenu(state.cur));
+});
+// iPhones don't send a contextmenu event for a long press
+els.grid.addEventListener("touchstart", (e) => {
+  clearTimeout(ctx.press);
+  const card = e.target.closest(".card"); if (!card || e.touches.length > 1) return;
+  const { clientX: x, clientY: y } = e.touches[0];
+  ctx.press = setTimeout(() => {
+    const v = state.byId.get(+card.dataset.id);
+    if (v && ctx.el.hidden) { openMenu(x, y, cardMenu(v)); ctx.held = true; }
+  }, 550);
+}, { passive: true });
+["touchmove", "touchcancel"].forEach((t) => els.grid.addEventListener(t, () => clearTimeout(ctx.press), { passive: true }));
+els.grid.addEventListener("touchend", () => { clearTimeout(ctx.press); if (ctx.held) { ctx.held = false; ctx.mute = Date.now() + 400; } });
+// any press outside closes the menu, and does nothing else
+document.addEventListener("pointerdown", (e) => {
+  if (ctx.el.hidden || ctx.el.contains(e.target)) return;
+  closeMenu();
+  if (e.button === 0) ctx.mute = Date.now() + 400;
+}, true);
+window.addEventListener("scroll", closeMenu, { passive: true });
+window.addEventListener("resize", closeMenu);
+window.addEventListener("blur", closeMenu);
+document.addEventListener("keydown", (e) => {
+  if (ctx.el.hidden) return;
+  e.stopPropagation();
+  if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); return closeMenu(); }
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const bs = [...ctx.el.querySelectorAll("button")], i = bs.indexOf(document.activeElement), d = e.key === "ArrowDown" ? 1 : -1;
+    bs[i < 0 ? (d > 0 ? 0 : bs.length - 1) : (i + d + bs.length) % bs.length].focus();
+  }
+}, true);
 
 // ---------- color themes ----------
 // The colors themselves are at the top of style.css.

@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.5.1"
+__version__ = "1.6.0"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -1730,6 +1730,19 @@ def r_bulk(h):
                             [(i, t) for i in ids])
         drop_orphan_tags(con)
     h.send_json({"items": {i: video_tags(con, i) for i in ids}})
+
+
+@route("POST", r"/api/bulk/watched")
+def r_bulk_watched(h):
+    body = h.json_body()
+    ids = [(int(i),) for i in body.get("ids") or [] if str(i).isdigit()]
+    con = h.db()
+    with con:
+        if body.get("watched"):
+            con.executemany("UPDATE videos SET views=max(views,1) WHERE id=?", ids)
+        else:
+            con.executemany("UPDATE videos SET views=0, last_viewed=NULL WHERE id=?", ids)
+    h.send_json({"ok": True})
 
 
 @route("POST", r"/api/videos/(\d+)/view")

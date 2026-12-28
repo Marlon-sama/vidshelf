@@ -128,6 +128,8 @@ The **Filters** button in the search box writes these for you. Commas mean "any 
 
 **Keyboard:** `/` search · `r` random · in the player: `←`/`→` ±10 s (Shift for ±60 s), `space` play/pause, `n`/`p` next/previous, `t` add tag, `f` fullscreen, `m` mute, `Esc` close.
 
+**Right-click** a video (or long-press on a phone) to play, download, copy a link, tag, mark as watched or jump to its folder. With several videos selected, the menu applies to all of them. The video in the player has its own menu. Shift + right-click opens the browser's normal menu.
+
 **Tagging many at once:** click **Select** (or Ctrl/⌘-click a thumbnail), Shift-click to select a range, type tags in the bar at the bottom and click **Add tag**.
 
 Tags are lowercase; spaces become `-`; commas separate several tags.
