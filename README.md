@@ -28,12 +28,20 @@ No libraries to install: it only needs Python 3.9+ and ffmpeg.
 GitHub builds a fresh image (`ghcr.io/marlon-sama/vidshelf`) every time code is pushed to `main`, for both normal x86 servers and ARM boxes like a Raspberry Pi.
 
 1. On your server, put `docker-compose.yml` in a folder, for example `~/vidshelf`. That file is all you need there.
-2. In it, change `/srv/videos` to your video folder.
+2. In it, change `/srv/videos` to your video folder. Add one line per folder if you have several (see below).
 3. Start it:
    ```sh
    docker compose up -d
    ```
 4. Open `http://your-server:8642`.
+
+**Several folders:** add a line for each under `volumes:`. The name after `/media/` is what you see in VidShelf. Nothing else needs to be set.
+```yaml
+      - /srv/videos:/media/Videos
+      - /mnt/disk2/clips:/media/Clips
+      - /home/me/phone:/media/Phone:ro    # read-only
+```
+Run `docker compose up -d` after changing them. You can rename or rearrange these later: videos are recognized by their content, so they keep their tags. Folders you had hidden need to be hidden again if their name changes.
 
 **Updating:**
 ```sh

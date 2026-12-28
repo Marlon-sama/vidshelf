@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -68,6 +68,7 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 class Config:
     roots: list = []
+    mount_parents: dict = {}
     data: str = ""
     db_path: str = ""
     no_login: bool = False
@@ -503,7 +504,7 @@ class Library:
         found = self.walk()
         con = connect()
         try:
-            existing = {r["path"]: r for r in con.execute("SELECT id, path, size, mtime, missing, fp FROM videos")}
+            existing = {r["path"]: r for r in con.execute("SELECT id, path, root, rel, size, mtime, missing, fp FROM videos")}
             gone = {p: r for p, r in existing.items() if p not in found and not r["missing"]}
             by_fp = {}
             for r in existing.values():
@@ -539,6 +540,9 @@ class Library:
                     con.execute("UPDATE videos SET size=?, mtime=?, fp=?, state=0, missing=0 WHERE id=?",
                                 (size, mtime, fp, vid))
                 for p, r in existing.items():
+                    # Same file, but the configured media folders were rearranged.
+                    if p in found and (r["root"], r["rel"]) != found[p][:2]:
+                        con.execute("UPDATE videos SET root=?, rel=? WHERE id=?", (*found[p][:2], r["id"]))
                     if p in found and r["missing"]:
                         con.execute("UPDATE videos SET missing=0 WHERE id=?", (r["id"],))
                         n_back += 1
@@ -1288,6 +1292,32 @@ def r_sprite(h, vid):
 
 # -- media ----------------------------------------------------------------
 
+def find_mount_parents():
+    """In a container: media roots that only hold mounted folders, with those mounts.
+
+    /media itself then belongs to the container, so it isn't shown as a folder,
+    and nothing may be uploaded to it: that would be lost with the container.
+    """
+    if os.environ.get("VIDSHELF_CONTAINER") != "1":
+        return {}
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+            mounts = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), line.split()[4]) for line in f]
+    except (OSError, IndexError):
+        return {}
+    out = {}
+    for root in CFG.roots:
+        below = [m for m in mounts if m.startswith(root.rstrip(os.sep) + os.sep)]
+        if below and root not in mounts:
+            out[root] = below
+    return out
+
+
+def in_container_only(path, root) -> bool:
+    mounts = CFG.mount_parents.get(root)
+    return mounts is not None and not any(path == m or path.startswith(m + os.sep) for m in mounts)
+
+
 def _check_in_roots(path):
     if not any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in CFG.roots):
         raise ApiError(403, "outside media roots")
@@ -1436,6 +1466,8 @@ def _upload_target(folder):
         raise ApiError(403, "That folder is a link to somewhere else")
     if not os.path.isdir(folder):
         raise ApiError(404, "That folder doesn't exist any more")
+    if in_container_only(folder, root):
+        raise ApiError(400, "That folder isn't on your server, only inside the container. Choose another one.")
     return folder, root
 
 
@@ -1500,13 +1532,16 @@ def r_upload_folders(h):
     hidden = hidden_folders()
     out, readonly = [], 0
     for p, root in _upload_dirs():
+        if in_container_only(p, root):
+            continue
         if not os.access(p, os.W_OK | os.X_OK):
             readonly += 1
             continue
         rel = os.path.relpath(p, root)
         rel = "" if rel == "." else rel
         base = os.path.basename(root.rstrip(os.sep)) or root
-        out.append({"path": p, "rel": rel, "label": f"{base}/{rel}" if rel else base,
+        label = rel if root in CFG.mount_parents else f"{base}/{rel}" if rel else base
+        out.append({"path": p, "rel": rel, "label": label,
                     "hidden": any(p == x or p.startswith(x.rstrip(os.sep) + os.sep) for x in hidden)})
         if len(out) >= 5000:
             break
@@ -1842,10 +1877,16 @@ def r_folders(h):
         counts.setdefault(r, 0)
     root_of = {}
     for p in counts:
-        root_of[p] = max((r for r in CFG.roots if p == r or p.startswith(r.rstrip(os.sep) + os.sep)), key=len)
+        root_of[p] = max((r for r in CFG.roots if p == r or p.startswith(r.rstrip(os.sep) + os.sep)),
+                         key=len, default=None)
     out = []
     for p in sorted(counts, key=lambda x: [c.lower() for c in x.split(os.sep)]):
         root = root_of[p]
+        if root is None:   # from a folder that was just removed from the configuration
+            continue
+        skip_root = root in CFG.mount_parents and not direct.get(root) and root not in hidden
+        if p == root and skip_root:
+            continue
         rel = os.path.relpath(p, root)
         rel = "" if rel == "." else rel
         anc = p
@@ -1858,7 +1899,7 @@ def r_folders(h):
         out.append({
             "path": p, "root": root, "rel": rel,
             "name": os.path.basename(p) if rel else (os.path.basename(root.rstrip(os.sep)) or root),
-            "depth": rel.count(os.sep) + 1 if rel else 0,
+            "depth": (rel.count(os.sep) + 1 if rel else 0) - (1 if skip_root else 0),
             "count": counts[p], "direct": direct.get(p, 0),
             "hidden": p in hidden, "parent_hidden": under_hidden,
         })
@@ -1968,6 +2009,9 @@ def main(argv=None):
             p.error(f"'{tool}' not found - install ffmpeg (e.g. apt install ffmpeg)")
 
     CFG.roots = roots
+    CFG.mount_parents = find_mount_parents()
+    for m in sorted(x for v in CFG.mount_parents.values() for x in v):
+        log.info("mounted folder: %s", m)
     CFG.no_login, CFG.managed_login = a.no_login, bool(a.password)
     CFG.workers, CFG.rescan_minutes = a.workers, a.rescan_minutes
     CFG.sprites, CFG.follow_symlinks = not a.no_sprites, a.follow_symlinks
