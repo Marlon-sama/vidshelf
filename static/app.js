@@ -610,7 +610,7 @@ let auth = null;
 api("/api/auth").then((a) => {
   auth = a;
   if (!a.login_enabled) return;
-  acct.btn.hidden = false;
+  $("#accountWho").hidden = $("#logoutBtn").hidden = false;
   $("#accountName").textContent = a.user;
   $("#changeLogin").hidden = a.managed;
 }).catch(() => {});
@@ -636,6 +636,26 @@ acct.form.addEventListener("submit", async (e) => {
     f.reset(); acct.dlg.close(); toast("Login updated. Other devices were logged out.");
   } catch (err) { fail(err.message); }
 });
+
+// ---------- color themes ----------
+// The colors themselves are at the top of style.css.
+const THEMES = {
+  Dark: [["dark", "VidShelf Dark"], ["catppuccin", "Catppuccin Mocha"], ["dracula", "Dracula"], ["everforest", "Everforest Dark"], ["github", "GitHub Dark"], ["gruvbox", "Gruvbox Dark"], ["material", "Material Oceanic"], ["palenight", "Material Palenight"], ["monokai", "Monokai Pro"], ["nord", "Nord"], ["onedark", "One Dark"], ["rosepine", "Rosé Pine"], ["solarized", "Solarized Dark"], ["tokyonight", "Tokyo Night"]],
+  Light: [["light", "VidShelf Light"], ["catppuccin-latte", "Catppuccin Latte"], ["everforest-light", "Everforest Light"], ["github-light", "GitHub Light"], ["gruvbox-light", "Gruvbox Light"], ["solarized-light", "Solarized Light"]],
+};
+const themeNow = () => document.documentElement.dataset.theme || "dark";
+$("#themeList").innerHTML = Object.entries(THEMES).map(([kind, list]) => `<h3>${kind}</h3><div class="theme-grid">${list.map(([id, name]) =>
+  `<button class="theme" role="radio" data-theme="${id}"><span class="tn">${name}<i>✓</i></span><span class="sw">${
+    ["panel2", "accent", "sel", "red", "green"].map((c) => `<b style="background:var(--${c})"></b>`).join("")}</span></button>`).join("")}</div>`).join("");
+function markTheme() { document.querySelectorAll(".theme").forEach((b) => b.setAttribute("aria-checked", b.dataset.theme === themeNow())); }
+$("#themeList").addEventListener("click", (e) => {
+  const b = e.target.closest(".theme"); if (!b) return;
+  document.documentElement.dataset.theme = b.dataset.theme;
+  store.set("theme", b.dataset.theme);
+  markTheme();
+});
+$("#themeBtn").onclick = () => { acct.menu.hidden = true; markTheme(); $("#themeDialog").showModal(); };
+$("#themeClose").onclick = () => $("#themeDialog").close();
 
 // ---------- filter panel ----------
 // The panel only edits "key:value" words in the search text, so filters combine
