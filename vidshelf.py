@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -1239,7 +1239,55 @@ def r_auth(h):
         "setup": login is None and not CFG.no_login, "min_password": MIN_PASSWORD,
         "user": login["user"] if ok and login and not CFG.no_login else None,
         "managed": CFG.managed_login if ok else None,
+        "avatar": avatar_url() if ok else None,
     })
+
+
+def avatar_path():
+    return os.path.join(CFG.data, "avatar.png")
+
+
+def avatar_url():
+    try:
+        return f"/api/account/avatar?v={os.stat(avatar_path()).st_mtime_ns}"
+    except OSError:
+        return None
+
+
+@route("GET", r"/api/account/avatar")
+def r_avatar(h):
+    h.send_file(avatar_path(), "image/png", "private, max-age=31536000, immutable")
+
+
+@route("POST", r"/api/account/avatar")
+def r_set_avatar(h):
+    """The page crops and shrinks the picture first and always sends a small PNG."""
+    if CFG.no_login:
+        raise ApiError(409, "Login is turned off")
+    if h.headers.get("Content-Type", "").split(";")[0].strip().lower() != "image/png":
+        raise ApiError(415, "expected image/png")
+    b = h.body
+    if b[:8] != b"\x89PNG\r\n\x1a\n" or b[12:16] != b"IHDR" or len(b) < 45:
+        raise ApiError(400, "That's not a PNG picture")
+    if not all(0 < int.from_bytes(b[i:i + 4], "big") <= 512 for i in (16, 20)):
+        raise ApiError(400, "That picture is too large")
+    tmp = avatar_path() + f".{secrets.token_hex(4)}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(b)
+        os.replace(tmp, avatar_path())
+    except OSError as e:
+        raise ApiError(500, f"Could not save the picture: {e.strerror}")
+    h.send_json({"avatar": avatar_url()})
+
+
+@route("DELETE", r"/api/account/avatar")
+def r_delete_avatar(h):
+    try:
+        os.remove(avatar_path())
+    except FileNotFoundError:
+        pass
+    h.send_json({"avatar": None})
 
 
 _SETUP_LOCK = threading.Lock()

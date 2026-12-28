@@ -6,7 +6,7 @@ A small self-hosted web app for a folder full of random videos. Point it at one 
 - **in-browser playback**. MP4/WebM/MKV/MOV play directly. AVI, WMV, FLV, MPEG-2, XviD, AC3/DTS audio and other formats are **converted live** with ffmpeg
 - **folders**: the *Folders* tab in the sidebar lists every folder it found, as a tree with video counts. Untick a folder to hide its videos (and its subfolders) from the grid, search, tags and *Surprise me*; click a folder name to browse only that folder
 - **uploads** from the browser into any of your folders, with progress and automatic resume after a dropped connection
-- **20 color themes**, dark and light: Catppuccin, Dracula, Everforest, GitHub, Gruvbox, Material, Monokai Pro, Nord, One Dark, Rosé Pine, Solarized, Tokyo Night (person icon → *Color theme*, saved per browser)
+- **20 color themes**, dark and light: Catppuccin, Dracula, Everforest, GitHub, Gruvbox, Material, Monokai Pro, Nord, One Dark, Rosé Pine, Solarized, Tokyo Night (your picture at the top right → *Color theme*, saved per browser)
 - **login page** with your own username and password
 - **tags**: add them in the player or tag many videos at once, then filter, rename, merge or delete them in the sidebar
 - **filters** for length, resolution, orientation, aspect ratio, format, codecs, file size, dates and watch status, with live counts
@@ -95,7 +95,7 @@ The first scan starts right away. Videos appear immediately, and thumbnails fill
 
 The first time you open VidShelf, it asks you to create a username and password. **Do this right after starting it**: until then, whoever opens the page first can create the account. There is one account; each device stays logged in for 30 days.
 
-Change the username or password, or log out, with the person icon at the top right. Changing the login signs out all other devices. After 8 wrong passwords, that address has to wait up to 5 minutes. (Behind a reverse proxy, all visitors count as one address.)
+Click your picture at the top right for the account page. There you can upload a picture, change your username or password, pick a color theme and log out. Changing the login signs out all other devices. After 8 wrong passwords, that address has to wait up to 5 minutes. (Behind a reverse proxy, all visitors count as one address.)
 
 **Forgot the password?** Reset it on the server, then open the page and create a new account. Your tags stay:
 ```sh

@@ -88,13 +88,14 @@ function setQuery(q) {
 // ---------- hash state ----------
 function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
-  return { q: p.get("q") || "", sort: p.get("sort") || store.get("sort", "added"), v: p.get("v") };
+  return { q: p.get("q") || "", sort: p.get("sort") || store.get("sort", "added"), v: p.get("v"), page: p.get("page") };
 }
 function writeHash() {
   const p = new URLSearchParams();
   if (state.q) p.set("q", state.q);
   if (state.sort !== "added") p.set("sort", state.sort);
   if (state.cur) p.set("v", state.cur.id);
+  if (acct.open) p.set("page", "account");
   const h = p.toString();
   if (location.hash.slice(1) !== h) history.replaceState(null, "", h ? "#" + h : location.pathname);
 }
@@ -459,6 +460,7 @@ $("#rescanBtn").onclick = async () => {
 async function openPlayer(id) {
   let v;
   try { v = await api("/api/videos/" + id); } catch (e) { return toast(e.message); }
+  closeAccount();
   // a history entry of its own, so the browser's back button leads to the grid
   if (!state.cur && els.player.hidden && !openPlayer.first) history.pushState(null, "", location.href);
   openPlayer.first = false;
@@ -802,9 +804,10 @@ els.tagForm.addEventListener("submit", async (e) => {
 });
 $("#pClose").onclick = closePlayer;
 // the header stays usable: anything that changes the grid leads back to it
-els.search.addEventListener("input", () => { if (state.cur) closePlayer(); });
-els.sort.addEventListener("change", () => { if (state.cur) closePlayer(); });
-["#brand", "#sidebarToggle", "#filterBtn", "#selectBtn"].forEach((s) => $(s).addEventListener("click", () => { if (state.cur) closePlayer(); }));
+const toGrid = () => { closeAccount(); if (state.cur) closePlayer(); };
+els.search.addEventListener("input", toGrid);
+els.sort.addEventListener("change", toGrid);
+["#brand", "#sidebarToggle", "#filterBtn", "#selectBtn"].forEach((s) => $(s).addEventListener("click", toGrid));
 $("#pPrev").onclick = () => step(-1);
 $("#pNext").onclick = () => step(1);
 $("#pRandom").onclick = () => playRandom();
@@ -858,37 +861,94 @@ async function playRandom() {
 $("#shuffleBtn").onclick = playRandom;
 
 // ---------- account ----------
-const acct = { btn: $("#accountBtn"), menu: $("#accountMenu"), dlg: $("#accountDialog"), form: $("#accountForm"), err: $("#accountErr") };
+const acct = { btn: $("#accountBtn"), page: $("#account"), big: $("#avatarBig"), file: $("#avatarFile"), open: false };
 let auth = null;
-api("/api/auth").then((a) => {
-  auth = a;
-  if (!a.login_enabled) return;
-  $("#accountWho").hidden = $("#logoutBtn").hidden = false;
-  $("#accountName").textContent = a.user;
-  $("#changeLogin").hidden = a.managed;
-}).catch(() => {});
-acct.btn.onclick = () => { acct.menu.hidden = !acct.menu.hidden; };
-document.addEventListener("click", (e) => { if (!e.target.closest(".account")) acct.menu.hidden = true; });
+const PERSON = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="8" r="4" stroke="currentColor" stroke-width="2" fill="none"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg>';
+function paintAccount() {
+  const on = !!(auth && auth.login_enabled);
+  // the picture, else the first letter of the name
+  const face = on && auth.avatar ? `<img src="${esc(auth.avatar)}" alt="">` : on && auth.user ? esc([...auth.user][0].toUpperCase()) : PERSON;
+  acct.btn.innerHTML = acct.big.innerHTML = face;
+  [acct.btn, acct.big].forEach((b) => b.classList.toggle("letter", on && !auth.avatar));
+  $("#acctProfile").hidden = $("#acctOut").hidden = !on;
+  $("#userForm").hidden = $("#passForm").hidden = !on || auth.managed;
+  $("#acctManaged").hidden = !on || !auth.managed;
+  $("#avatarRemove").hidden = !on || !auth.avatar;
+  $("#avatarPick").textContent = on && auth.avatar ? "Change picture" : "Upload picture";
+  if (on) { $("#accountName").textContent = auth.user; acct.btn.title = `Account (${auth.user})`; $("#passForm").user.value = auth.user; }
+  $("#themeName").textContent = (Object.values(THEMES).flat().find(([id]) => id === themeNow()) || ["", ""])[1];
+}
+function resetAccountForms() {
+  ["#userForm", "#passForm"].forEach((s) => { $(s).reset(); $(s).querySelector(".login-err").hidden = true; });
+  if (auth && auth.user) { $("#userForm").user.value = auth.user; $("#passForm").user.value = auth.user; }
+}
+function openAccount(fromHistory) {
+  if (acct.open) return;
+  if (!fromHistory) history.pushState(null, "", location.href);
+  acct.open = true; acct.page.hidden = false;
+  if (state.cur) els.video.pause();
+  document.body.style.overflow = "hidden"; document.body.classList.add("paged");
+  paintAccount(); resetAccountForms();
+  acct.page.scrollTop = 0; acct.page.focus({ preventScroll: true });
+  writeHash();
+}
+function closeAccount() {
+  if (!acct.open) return;
+  acct.open = false; acct.page.hidden = true;
+  document.body.classList.remove("paged");
+  if (!state.cur) document.body.style.overflow = "";
+  resetAccountForms(); writeHash();
+}
+api("/api/auth").then((a) => { auth = a; paintAccount(); if (acct.open) resetAccountForms(); }).catch(() => {});
+acct.btn.onclick = () => (acct.open ? closeAccount() : openAccount());
+$("#acctClose").onclick = closeAccount;
 $("#logoutBtn").onclick = async () => {
-  try { await api("/api/logout", { method: "POST" }); location.reload(); } catch (e) { toast(e.message); }
+  try { await api("/api/logout", { method: "POST" }); closeAccount(); location.reload(); } catch (e) { toast(e.message); }
 };
-$("#changeLogin").onclick = () => {
-  acct.menu.hidden = true; acct.form.reset(); acct.err.hidden = true;
-  acct.form.user.value = auth.user;
-  acct.dlg.showModal();
-};
-$("#accountCancel").onclick = () => acct.dlg.close();
-acct.form.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const f = acct.form;
-  const fail = (m) => { acct.err.textContent = m; acct.err.hidden = false; };
-  if (f.password.value !== f.repeat.value) return fail("The new passwords don't match");
+async function saveLogin(form, body, msg) {
+  const err = form.querySelector(".login-err"), btn = form.querySelector("button");
+  err.hidden = true; btn.disabled = true;
   try {
-    const r = await api("/api/account", { method: "POST", body: { current: f.current.value, user: f.user.value, password: f.password.value } });
-    auth.user = r.user; $("#accountName").textContent = r.user;
-    f.reset(); acct.dlg.close(); toast("Login updated. Other devices were logged out.");
-  } catch (err) { fail(err.message); }
+    const r = await api("/api/account", { method: "POST", body });
+    auth.user = r.user; paintAccount(); resetAccountForms();
+    toast(msg + ". Your other devices were logged out.", 5000);
+  } catch (e) { err.textContent = e.message; err.hidden = false; }
+  btn.disabled = false;
+}
+$("#userForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const f = e.target, user = f.user.value.trim();
+  if (user === auth.user) { const err = f.querySelector(".login-err"); err.textContent = "That's already your username"; err.hidden = false; return; }
+  saveLogin(f, { user, current: f.current.value }, "Username changed");
 });
+$("#passForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const f = e.target;
+  if (f.password.value !== f.repeat.value) { const err = f.querySelector(".login-err"); err.textContent = "The new passwords don't match"; err.hidden = false; return; }
+  saveLogin(f, { user: auth.user, current: f.current.value, password: f.password.value }, "Password changed");
+});
+// picture: cropped to a square and shrunk here, so any size of photo works
+acct.big.onclick = $("#avatarPick").onclick = () => acct.file.click();
+acct.file.onchange = async () => {
+  const file = acct.file.files[0]; acct.file.value = "";
+  if (!file) return;
+  let img;
+  try { img = await createImageBitmap(file); } catch (_) { return toast("Your browser can't read that picture. Try a JPG or PNG.", 5000); }
+  const c = document.createElement("canvas"), side = Math.min(img.width, img.height), g = c.getContext("2d");
+  c.width = c.height = 256; g.imageSmoothingQuality = "high";
+  g.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 256, 256);
+  const blob = await new Promise((ok) => c.toBlob(ok, "image/png"));
+  try {
+    const r = await fetch("/api/account/avatar", { method: "POST", headers: { "Content-Type": "image/png" }, body: blob });
+    if (r.status === 401) return location.reload();
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    auth.avatar = d.avatar; paintAccount(); toast("Picture saved");
+  } catch (e) { toast(e.message || "Upload failed"); }
+};
+$("#avatarRemove").onclick = async () => {
+  try { await api("/api/account/avatar", { method: "DELETE" }); auth.avatar = null; paintAccount(); } catch (e) { toast(e.message); }
+};
 
 // ---------- right-click menu ----------
 // Shift + right-click still opens the browser's own menu.
@@ -1177,9 +1237,9 @@ $("#themeList").addEventListener("click", (e) => {
   const b = e.target.closest(".theme"); if (!b) return;
   document.documentElement.dataset.theme = b.dataset.theme;
   store.set("theme", b.dataset.theme);
-  markTheme();
+  markTheme(); paintAccount();
 });
-$("#themeBtn").onclick = () => { acct.menu.hidden = true; markTheme(); $("#themeDialog").showModal(); };
+$("#themeBtn").onclick = () => { markTheme(); $("#themeDialog").showModal(); };
 $("#themeClose").onclick = () => $("#themeDialog").close();
 
 // ---------- filter panel ----------
@@ -1503,7 +1563,6 @@ document.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault
 document.addEventListener("drop", (e) => {
   if (!hasFiles(e)) return;
   e.preventDefault(); dragDepth = 0; dragUi(false);
-  if (acct.dlg.open) return;
   const files = [...e.dataTransfer.files];
   if (state.cur) closePlayer();
   openUpload(files);
@@ -1516,14 +1575,14 @@ document.addEventListener("keydown", (e) => {
   const typing = tag === "input" || tag === "textarea" || tag === "select";
   if (e.key === "Escape") {
     if (typing) { e.target.blur(); return; }
-    if (!acct.menu.hidden) { acct.menu.hidden = true; return; }
+    if (acct.open) { closeAccount(); return; }
     if (!$("#help").hidden) { $("#help").hidden = true; return; }
     if (document.fullscreenElement) { document.exitFullscreen(); return; }
     if (state.cur) { closePlayer(); return; }
     if (state.selecting) { setSelecting(false); return; }
     return;
   }
-  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (typing || acct.open || e.ctrlKey || e.metaKey || e.altKey) return;
   if (state.cur) {
     const vid = els.video;
     if (/^[jklmf,.<>90 ]$|^Arrow|^Home$|^End$/.test(e.key)) wakeOsc();
@@ -1577,6 +1636,7 @@ window.addEventListener("hashchange", () => {
   if (h.q !== state.q || h.sort !== state.sort) {
     state.q = h.q; state.sort = h.sort; els.search.value = h.q; els.sort.value = h.sort; if (state.cur && !h.v) closePlayer(); reset(); renderTags();
   }
+  if (h.page === "account") openAccount(true); else closeAccount();
   // back and forward between the grid and a video
   if (!h.v && state.cur) closePlayer();
   else if (h.v && /^\d+$/.test(h.v) && (!state.cur || state.cur.id !== +h.v)) { openPlayer.first = true; openPlayer(+h.v); }
@@ -1591,4 +1651,5 @@ loadTags();
 setTab(state.tab === "folders" ? "folders" : "tags");
 pollStatus();
 if (h.v && /^\d+$/.test(h.v)) { openPlayer.first = true; openPlayer(+h.v); }
+if (h.page === "account") openAccount(true);
 })();

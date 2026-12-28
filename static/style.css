@@ -306,12 +306,30 @@ body.watching .bulk-bar { display: none; }
 .login-err { margin: 0; color: var(--red); }
 .login-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 dialog::backdrop { background: rgba(5,6,8,.7); }
-.account { position: relative; }
-.account-menu { position: absolute; right: 0; top: 44px; z-index: 30; min-width: 200px; padding: 6px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.5); }
-.account-menu .who { padding: 8px 10px; color: var(--muted); border-bottom: 1px solid var(--line); margin-bottom: 4px; word-break: break-word; }
-.account-menu .who b { color: var(--text); }
-.account-menu button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 7px; background: none; text-align: left; cursor: pointer; }
-.account-menu button:hover { background: var(--panel2); }
+.avatar { flex: none; display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; overflow: hidden; background: var(--panel2); color: var(--muted); font-size: 16px; font-weight: 700; cursor: pointer; }
+.avatar.letter { background: var(--accent); color: var(--accent-ink); }
+.avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.avatar:hover, .avatar:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.top .avatar { margin-left: auto; }
+.avatar.big { width: 92px; height: 92px; font-size: 40px; }
+.avatar.big svg { width: 44px; height: 44px; }
+.account-page { z-index: 17; }
+.account-col { width: min(100% - 28px, 520px); margin: 0 auto; padding-bottom: 60px; display: grid; gap: 14px; }
+.account-col .watch-back { justify-self: start; margin-bottom: -14px; }
+.watch.account-page h1 { margin: 6px 0 2px; font-size: 24px; }
+.watch.account-page h2 { margin: 0; font-size: 16px; }
+.acct-card { display: grid; gap: 14px; margin: 0; padding: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; }
+.acct-card label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
+.acct-card input:not([hidden]) { width: 100%; height: 40px; padding: 0 12px; font-size: 16px; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; outline: none; }
+.acct-card input:focus { border-color: var(--accent); }
+.acct-card .btn { justify-self: start; }
+.acct-profile { grid-template-columns: auto 1fr; align-items: center; gap: 20px; }
+.acct-name { margin-bottom: 10px; font-size: 19px; font-weight: 700; word-break: break-word; }
+.acct-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+.acct-line { grid-template-columns: 1fr auto; align-items: center; }
+.acct-line span, .acct-note { color: var(--muted); font-size: 13px; }
+.acct-note { display: block; line-height: 1.6; }
+body.paged .bulk-bar { display: none; }
 
 /* ---------- right-click menu ---------- */
 .card { -webkit-touch-callout: none; }
@@ -430,6 +448,7 @@ body.marquee, body.marquee * { user-select: none; -webkit-user-select: none; cur
   :root { --top: 100px; }
   .top { flex-wrap: wrap; align-content: center; gap: 6px; padding: 0 8px; }
   .top-actions { margin-left: auto; gap: 6px; }
+  .top .avatar { margin-left: 0; width: 32px; height: 32px; }
   .filter-groups { grid-template-columns: 1fr; }
   .frange input, .search input { font-size: 16px; }
   .search { order: 5; flex: 1 0 100%; max-width: none; }
