@@ -134,7 +134,7 @@ Videos are sent in pieces of 8 MB. Behind nginx, allow that with `client_max_bod
 
 The **Filters** button in the search box writes these for you. Commas mean "any of these"; separate terms combine with AND. Click a tag in the sidebar to add it to the search; Shift-click excludes it. The search and sort settings are kept in the URL, so you can bookmark them.
 
-**Keyboard:** `/` search · `r` random · in the player: `←`/`→` ±10 s (Shift for ±60 s), `space` play/pause, `n`/`p` next/previous, `t` add tag, `f` fullscreen, `m` mute, `Esc` close.
+**Keyboard:** `/` search · `r` random · in the player: `←`/`→` ±10 s (Shift for ±60 s), `space` or `k` play/pause, `9`/`0` volume, `m` mute, `<`/`>` speed, `,`/`.` one frame back/forward, `l` loop, `n`/`p` next/previous, `f` fullscreen, `t` add tag, `Esc` close. Double-click for fullscreen. On touch screens, double-tap the left or right side to skip 10 s.
 
 **Right-click** a video (or long-press on a phone) to play, download, copy a link, tag, mark as watched, rename, delete or jump to its folder. With several videos selected, the menu applies to all of them. The video in the player has its own menu. Shift + right-click opens the browser's normal menu.
 
@@ -148,7 +148,7 @@ Tags are lowercase; spaces become `-`; commas separate several tags.
 
 ## Notes
 
-- **Playback.** Files the browser can play are served directly, with full seeking. Other files are converted live to H.264/AAC, and seeking uses the orange bar under the video. If a file *looks* playable but shows a black picture or has no sound (for example HEVC on some browsers, or AC3 audio inside MP4), choose **Not playing right? Convert live** from the ⋯ menu below the video. Live conversion uses CPU; H.264 video in an odd container (AVI, TS, MKV with AC3) is only remuxed, which costs very little.
+- **Playback.** Files the browser can play are served directly, with full seeking. Other files are converted live to H.264/AAC, and jumping to another position takes a moment, because the server restarts the conversion there. If a file *looks* playable but shows a black picture or has no sound (for example HEVC on some browsers, or AC3 audio inside MP4), choose **Not playing right? Convert live** from the ⋯ menu below the video. Live conversion uses CPU; H.264 video in an odd container (AVI, TS, MKV with AC3) is only remuxed, which costs very little.
 - **Safari/iPhone** need byte-range support for video, so live conversion doesn't play there. Direct-playable files work fine.
 - **Hidden folders** are stored on the server, so they apply on every device. Hidden videos are not deleted or forgotten: tick the folder again, or click *Show all*, and they're back with their tags. The status line shows how many videos are hidden.
 - **Missing files.** Deleted or unmounted files are hidden, not forgotten: if they come back, their tags come back too.

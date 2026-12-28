@@ -8,7 +8,7 @@ const els = {
   search: $("#search"), sort: $("#sort"), grid: $("#grid"), sentinel: $("#sentinel"), empty: $("#empty"),
   status: $("#statusLine"), tagList: $("#tagList"), tagFilter: $("#tagFilter"), tagOptions: $("#tagOptions"),
   untaggedBtn: $("#untaggedBtn"), untaggedCount: $("#untaggedCount"), sidebar: $("#sidebar"),
-  player: $("#player"), video: $("#video"), tcBar: $("#tcBar"), tcSeek: $("#tcSeek"), tcTime: $("#tcTime"), tcDur: $("#tcDur"),
+  player: $("#player"), video: $("#video"), tcBar: $("#tcBar"),
   pTitle: $("#pTitle"), pFolder: $("#pFolder"), pMeta: $("#pMeta"), pTags: $("#pTags"), tagForm: $("#tagForm"),
   tagInput: $("#tagInput"), pDownload: $("#pDownload"),
   folderList: $("#folderList"), folderFilter: $("#folderFilter"),
@@ -21,7 +21,7 @@ const state = {
   selecting: false, selected: new Set(), lastClicked: null,
   tags: [], untagged: 0, editTags: false,
   folders: [], expanded: new Set(store0("expanded", [])), tab: store0("tab", "tags"),
-  cur: null, mode: "direct", tcOffset: 0, tcDragging: false,
+  cur: null, mode: "direct", tcOffset: 0, seekTarget: null, loop: false,
   status: null, knownCount: null,
 };
 
@@ -467,7 +467,7 @@ async function openPlayer(id) {
   document.body.style.overflow = "hidden"; document.body.classList.add("watching");
   $("#watchCol").style.setProperty("--ar", v.width && v.height ? (v.width / v.height).toFixed(4) : "1.7778");
   els.player.scrollTop = 0; els.player.focus({ preventScroll: true });
-  renderPlayerInfo(); renderUpNext();
+  renderPlayerInfo(); renderUpNext(); mediaInfo();
   startPlayback(v.play, 0);
   writeHash();
   api(`/api/videos/${id}/view`, { method: "POST" }).then(() => {
@@ -476,6 +476,7 @@ async function openPlayer(id) {
 }
 function closePlayer() {
   els.video.pause();
+  clearTimeout(osc.seekTimer); state.seekTarget = null;
   els.video.removeAttribute("src"); els.video.load();
   els.player.hidden = true;
   document.body.style.overflow = ""; document.body.classList.remove("watching");
@@ -484,12 +485,13 @@ function closePlayer() {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   writeHash();
 }
-function absTime() { return state.mode === "transcode" ? state.tcOffset + (els.video.currentTime || 0) : (els.video.currentTime || 0); }
+function absTime() { if (state.seekTarget != null) return state.seekTarget; return state.mode === "transcode" ? state.tcOffset + (els.video.currentTime || 0) : (els.video.currentTime || 0); }
 
-function startPlayback(mode, t) {
+function startPlayback(mode, t, paused, from) {
+  osc.token = null;
   const v = state.cur; if (!v) return;
   const vid = els.video;
-  state.mode = mode;
+  state.mode = mode; state.seekTarget = null; clearTimeout(osc.seekTimer);
   vid.onerror = null; vid.onloadedmetadata = null;
   if (mode === "direct") {
     els.tcBar.hidden = true;
@@ -503,35 +505,252 @@ function startPlayback(mode, t) {
   } else {
     els.tcBar.hidden = false;
     state.tcOffset = t || 0;
-    els.tcSeek.max = Math.max(1, Math.floor(v.duration || 0));
-    els.tcSeek.value = state.tcOffset;
-    els.tcDur.textContent = fmtDur(v.duration);
-    els.tcTime.textContent = fmtDur(state.tcOffset);
-    vid.src = `${v.stream}?t=${state.tcOffset.toFixed(1)}`;
-    vid.onerror = () => { if (state.cur === v && state.mode === "transcode") toast("Playback failed for this file"); };
+    if (!t) vid.src = `${v.stream}?t=0`;
+    else {
+      // ask where it can really start, so the time shown is right
+      const token = osc.token = {}; state.seekTarget = t; osc.seekPaused = !!paused;
+      vid.removeAttribute("src"); vid.load(); spin(true);
+      api(`/api/videos/${v.id}/seekpoint?t=${t.toFixed(3)}&from=${(from || 0).toFixed(3)}`)
+        .catch(() => ({ start: t, query: `t=${t.toFixed(3)}&encode=1` })).then((r) => {
+          if (osc.token !== token || state.cur !== v || state.mode !== "transcode") return;
+          state.tcOffset = r.start; state.seekTarget = null;
+          vid.src = `${v.stream}?${r.query}`;
+          vid.defaultPlaybackRate = vid.playbackRate = osc.speed;
+          if (!osc.seekPaused) vid.play().catch(() => {});
+          paintOsc();
+        });
+    }
+    vid.onerror = () => { if (state.cur === v && state.mode === "transcode" && vid.getAttribute("src")) toast("Playback failed for this file"); };
   }
-  vid.play().catch(() => {});
+  vid.loop = mode === "direct" && state.loop;
+  vid.defaultPlaybackRate = vid.playbackRate = osc.speed;
+  if (!paused && vid.getAttribute("src")) vid.play().catch(() => {});
+  paintOsc();
   function fallback() {
     if (state.cur !== v || state.mode !== "direct") return;
     toast("Your browser can't play this file directly, converting it live…");
     startPlayback("transcode", vid.currentTime || 0);
   }
 }
-els.video.addEventListener("timeupdate", () => {
-  if (state.mode !== "transcode" || state.tcDragging) return;
-  const t = absTime();
-  els.tcSeek.value = t; els.tcTime.textContent = fmtDur(t);
-});
-els.tcSeek.addEventListener("input", () => { state.tcDragging = true; els.tcTime.textContent = fmtDur(+els.tcSeek.value); });
-els.tcSeek.addEventListener("change", () => { state.tcDragging = false; startPlayback("transcode", +els.tcSeek.value); });
+const lengthOf = () => (state.cur && state.cur.duration) || (state.mode === "direct" && isFinite(els.video.duration) ? els.video.duration : 0) || 0;
+function seekTo(t) {
+  const vid = els.video, len = lengthOf();
+  if (!state.cur) return;
+  t = Math.max(0, len ? Math.min(t, len - (state.mode === "direct" ? 0.05 : 1)) : t);
+  if (state.mode === "direct") { vid.currentTime = t; return paintOsc(); }
+  // Converted videos restart on the server at the new position. Wait a moment,
+  // so several quick key presses turn into one restart.
+  if (state.seekTarget == null) osc.seekFrom = absTime();
+  const paused = state.seekTarget != null ? osc.seekPaused : vid.paused && !vid.ended;
+  osc.seekPaused = paused; state.seekTarget = t; paintOsc();
+  clearTimeout(osc.seekTimer);
+  osc.seekTimer = setTimeout(() => startPlayback("transcode", t, osc.seekPaused, osc.seekFrom), 250);
+}
 function seekBy(d) {
-  const v = state.cur; if (!v) return;
-  if (state.mode === "transcode") {
-    const t = Math.max(0, Math.min((v.duration || 1e9) - 1, absTime() + d));
-    startPlayback("transcode", t);
-  } else {
-    els.video.currentTime = Math.max(0, els.video.currentTime + d);
+  seekTo(absTime() + d);
+  osc.skip = Date.now() < osc.skipUntil && Math.sign(osc.skip) === Math.sign(d) ? osc.skip + d : d;
+  osc.skipUntil = Date.now() + 800;
+  flash(`${osc.skip > 0 ? "+" : "−"}${Math.abs(osc.skip)} s`, d > 0 ? "right" : "left");
+}
+
+// ---------- on-screen controls ----------
+const osc = {
+  pv: $("#pv"), bar: $("#osc"), seek: $("#oscSeek"), pos: $("#oscPos"), buf: $("#oscBuf"), hov: $("#oscHover"), knob: $("#oscKnob"),
+  tip: $("#oscTip"), shot: $("#oscShot"), tipTime: $("#oscTipTime"), time: $("#oscTime"), vol: $("#oscVol"), spin: $("#oscSpin"), flash: $("#oscFlash"),
+  speed: 1, drag: null, resume: false, idle: 0, raf: 0, spinTimer: 0, seekTimer: 0, seekPaused: false, skip: 0, skipUntil: 0, left: store.get("timeLeft", false),
+};
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3];
+const svg = (d, fill) => `<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="${d}" ${fill ? 'fill="currentColor"' : 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'}/></svg>`;
+const ICON = {
+  play: svg("M8 5.2v13.6a.8.8 0 0 0 1.2.7l10.6-6.8a.8.8 0 0 0 0-1.4L9.2 4.5a.8.8 0 0 0-1.2.7z", 1), pause: svg("M7 5h3.4v14H7zM13.6 5H17v14h-3.4z", 1),
+  replay: svg("M4 12a8 8 0 1 0 2.6-5.9M4 4v4.5h4.5"),
+  prev: svg("M18.5 6v12l-9-6zM6 6h2v12H6z", 1), next: svg("M5.5 6v12l9-6zM16 6h2v12h-2z", 1),
+  vol2: svg("M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"), vol1: svg("M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4.2 4.2 0 0 1 0 6"),
+  vol0: svg("M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5"),
+  fs: svg("M4 9V5h5M15 5h5v4M20 15v4h-5M9 19H4v-4"), unfs: svg("M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"), pip: svg("M4 5h16v14H4zM12.5 12H17v4h-4.5z"),
+};
+$("#oscPrev").innerHTML = ICON.prev; $("#oscNext").innerHTML = ICON.next; $("#oscPip").innerHTML = ICON.pip;
+const setIcon = (el, name) => { if (el.dataset.icon !== name) { el.dataset.icon = name; el.innerHTML = ICON[name]; } };
+$("#oscPip").hidden = !document.pictureInPictureEnabled;
+
+function paintOsc() {
+  const v = state.cur, vid = els.video; if (!v) return;
+  const len = lengthOf(), t = osc.drag != null ? osc.drag : absTime(), pct = len ? Math.min(100, (t / len) * 100) : 0;
+  osc.pos.style.width = pct + "%"; osc.knob.style.left = pct + "%";
+  const off = state.mode === "transcode" ? state.tcOffset : 0;
+  let end = 0;
+  for (let i = 0; i < vid.buffered.length; i++) if (vid.buffered.start(i) <= vid.currentTime + 0.5) end = Math.max(end, vid.buffered.end(i));
+  osc.buf.style.width = len ? Math.min(100, ((off + end) / len) * 100) + "%" : "0";
+  const text = osc.left && len ? `−${fmtDur(len - t)} / ${fmtDur(len)}` : `${fmtDur(t)}${len ? " / " + fmtDur(len) : ""}`;
+  if (osc.time.textContent !== text) {
+    osc.time.textContent = text;
+    osc.seek.setAttribute("aria-valuemax", Math.round(len)); osc.seek.setAttribute("aria-valuenow", Math.round(t)); osc.seek.setAttribute("aria-valuetext", `${fmtDur(t)} of ${fmtDur(len)}`);
   }
+  const icon = vid.ended && state.seekTarget == null ? "replay" : vid.paused ? "play" : "pause";
+  setIcon($("#oscPlay"), icon); setIcon($("#oscBig"), icon);
+  setIcon($("#oscMute"), vid.muted || !vid.volume ? "vol0" : vid.volume < 0.5 ? "vol1" : "vol2");
+  if (document.activeElement !== osc.vol) osc.vol.value = vid.muted ? 0 : vid.volume;
+  osc.vol.style.setProperty("--v", (vid.muted ? 0 : vid.volume) * 100 + "%");
+  setIcon($("#oscFs"), document.fullscreenElement ? "unfs" : "fs");
+  $("#oscSpeed").textContent = osc.speed + "×";
+  $("#oscTitle").textContent = baseName(v.name);
+}
+function tickOsc() { paintOsc(); if (state.cur && !els.video.paused) osc.raf = requestAnimationFrame(tickOsc); }
+["play", "pause", "ended", "timeupdate", "progress", "volumechange", "loadedmetadata", "seeked", "ratechange"].forEach((n) => els.video.addEventListener(n, paintOsc));
+els.video.addEventListener("play", () => { cancelAnimationFrame(osc.raf); tickOsc(); wakeOsc(); });
+["pause", "ended"].forEach((n) => els.video.addEventListener(n, wakeOsc));
+els.video.addEventListener("ended", () => { if (state.loop && state.mode === "transcode") startPlayback("transcode", 0); });
+
+// The controls hide after a moment while a video is playing.
+function wakeOsc() {
+  osc.pv.classList.add("osc-show"); clearTimeout(osc.idle);
+  osc.idle = setTimeout(hideOsc, 2600);
+}
+function hideOsc() {
+  const busy = els.video.paused || osc.drag != null || osc.bar.querySelector(":focus-visible") || (!ctx.el.hidden && state.cur);
+  if (busy) { clearTimeout(osc.idle); osc.idle = setTimeout(hideOsc, 1000); return; }
+  osc.pv.classList.remove("osc-show");
+}
+osc.pv.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse") wakeOsc(); });
+osc.pv.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse" && osc.drag == null) { clearTimeout(osc.idle); osc.idle = setTimeout(hideOsc, 500); } });
+osc.bar.addEventListener("focusin", wakeOsc);
+osc.bar.addEventListener("click", wakeOsc);
+// a mouse click shouldn't leave the focus on a button, or the space bar would press it again
+els.player.addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
+
+function flash(text, side) {
+  osc.flash.className = "osc-flash"; void osc.flash.offsetWidth;   // restart the animation
+  osc.flash.innerHTML = ICON[text] || esc(text);
+  osc.flash.className = `osc-flash go ${side || ""}`;
+}
+function togglePlay() {
+  const vid = els.video;
+  if (state.seekTarget != null) { osc.seekPaused = !osc.seekPaused; return seekTo(state.seekTarget); }
+  if (vid.ended) { seekTo(0); if (state.mode === "direct") vid.play().catch(() => {}); return; }
+  if (vid.paused) { vid.play().catch(() => {}); flash("play"); } else { vid.pause(); flash("pause"); }
+}
+function toggleLoop() { state.loop = !state.loop; els.video.loop = state.loop && state.mode === "direct"; flash(state.loop ? "Loop on" : "Loop off"); }
+function togglePip() {
+  if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+  else els.video.requestPictureInPicture().catch(() => toast("Not available for this video yet"));
+}
+function changeVolume(d) {
+  const vid = els.video, was = vid.muted ? 0 : vid.volume;
+  vid.volume = Math.max(0, Math.min(1, Math.round((was + d) * 100) / 100)); vid.muted = false;
+  flash(`Volume ${Math.round(vid.volume * 100)}%`);
+}
+function setSpeed(s) { osc.speed = s; els.video.defaultPlaybackRate = els.video.playbackRate = s; flash(`${s}×`); paintOsc(); }
+function changeSpeed(d) { setSpeed(SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, SPEEDS.indexOf(osc.speed) + d))]); }
+function frameStep(d) {
+  if (state.mode !== "direct") return flash("Not while converting");
+  els.video.pause(); seekTo(els.video.currentTime + d / 30);
+}
+function toggleFs() {
+  if (document.fullscreenElement) return document.exitFullscreen();
+  if (osc.pv.requestFullscreen) {
+    osc.pv.requestFullscreen().then(() => {
+      const v = state.cur;   // phones: turn the screen to match the video
+      if (v && v.width && screen.orientation && screen.orientation.lock) screen.orientation.lock(v.width >= v.height ? "landscape" : "portrait").catch(() => {});
+    }).catch(() => {});
+  } else if (els.video.webkitEnterFullscreen) els.video.webkitEnterFullscreen();   // iPhone: Apple's own controls
+}
+document.addEventListener("fullscreenchange", () => {
+  // only what's inside the fullscreen element can be seen
+  const home = document.fullscreenElement === osc.pv ? osc.pv : document.body;
+  home.append(ctx.el, els.toast); closeMenu(); paintOsc(); wakeOsc();
+});
+$("#oscPlay").onclick = $("#oscBig").onclick = togglePlay;
+$("#oscPrev").onclick = () => step(-1);
+$("#oscNext").onclick = () => step(1);
+$("#oscMute").onclick = () => { const vid = els.video; if (!vid.volume) { vid.volume = 0.5; vid.muted = false; } else vid.muted = !vid.muted; };
+$("#oscPip").onclick = togglePip;
+$("#oscFs").onclick = toggleFs;
+osc.time.onclick = () => { osc.left = !osc.left; store.set("timeLeft", osc.left); paintOsc(); };
+$("#oscSpeed").onclick = () => {
+  if (Date.now() < ctx.mute) return;
+  const r = $("#oscSpeed").getBoundingClientRect();
+  openMenu(0, 0, SPEEDS.slice().reverse().map((s) => ({ label: s === 1 ? "Normal" : s + "×", on: s === osc.speed, run: () => setSpeed(s) })));
+  const m = ctx.el.getBoundingClientRect();
+  ctx.el.style.left = Math.max(8, Math.min(r.left + r.width / 2 - m.width / 2, innerWidth - m.width - 8)) + "px";
+  ctx.el.style.top = Math.max(8, r.top - m.height - 14) + "px";
+};
+// volume, remembered in this browser
+osc.vol.addEventListener("input", () => { els.video.volume = +osc.vol.value; els.video.muted = false; });
+osc.vol.addEventListener("change", () => osc.vol.blur());   // give the arrow keys back to seeking
+els.video.volume = Math.max(0, Math.min(1, +store.get("volume", 1))); els.video.muted = !!store.get("muted", false);
+els.video.addEventListener("volumechange", () => { store.set("volume", els.video.volume); store.set("muted", els.video.muted); });
+osc.pv.addEventListener("wheel", (e) => { if (document.fullscreenElement) { e.preventDefault(); wakeOsc(); changeVolume(e.deltaY < 0 ? 0.05 : -0.05); } }, { passive: false });
+
+// timeline
+function seekPoint(e) {
+  const r = osc.seek.getBoundingClientRect(), f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  const v = state.cur, t = f * lengthOf();
+  osc.hov.style.width = f * 100 + "%";
+  osc.tipTime.textContent = fmtDur(t);
+  osc.shot.hidden = !(v && v.sprite);
+  if (v && v.sprite) {
+    osc.shot.style.backgroundImage = `url("${v.sprite}")`;
+    osc.shot.style.backgroundPosition = `${(Math.min(SPRITE_FRAMES - 1, Math.floor(f * SPRITE_FRAMES)) / (SPRITE_FRAMES - 1)) * 100}% 0`;
+  }
+  osc.tip.hidden = !lengthOf();
+  const w = osc.tip.offsetWidth / 2;
+  osc.tip.style.left = Math.max(w, Math.min(r.width - w, f * r.width)) + "px";
+  return t;
+}
+function dropSeek(e, go) {
+  if (osc.drag == null) return;
+  const t = osc.drag; osc.drag = null; osc.pv.classList.remove("osc-drag");
+  if (go) { seekTo(t); if (osc.resume && state.mode === "direct") els.video.play().catch(() => {}); }
+  if (e.pointerType !== "mouse") { osc.tip.hidden = true; osc.hov.style.width = 0; }
+  paintOsc(); wakeOsc();
+}
+osc.seek.addEventListener("pointerdown", (e) => {
+  if (e.button || !lengthOf()) return;
+  e.preventDefault(); osc.seek.setPointerCapture(e.pointerId);
+  osc.drag = seekPoint(e); osc.resume = !els.video.paused; osc.pv.classList.add("osc-drag");
+  if (state.mode === "direct") { els.video.pause(); els.video.currentTime = osc.drag; }
+  paintOsc();
+});
+osc.seek.addEventListener("pointermove", (e) => {
+  const t = seekPoint(e);
+  if (osc.drag == null) return;
+  osc.drag = t;
+  if (state.mode === "direct" && !els.video.seeking) els.video.currentTime = t;   // show the picture while dragging
+  paintOsc();
+});
+osc.seek.addEventListener("pointerup", (e) => dropSeek(e, true));
+osc.seek.addEventListener("pointercancel", (e) => dropSeek(e, true));
+osc.seek.addEventListener("pointerleave", () => { if (osc.drag == null) { osc.tip.hidden = true; osc.hov.style.width = 0; } });
+
+// clicks and taps on the picture
+let lastTap = { t: 0, side: 0 }, touchPic = false;
+els.video.addEventListener("pointerdown", (e) => { touchPic = e.pointerType !== "mouse"; });
+els.video.addEventListener("click", (e) => {
+  if (Date.now() < ctx.mute) return;
+  if (!touchPic) return togglePlay();
+  // touch: one tap shows or hides the controls, two on a side skip 10 seconds
+  const r = els.video.getBoundingClientRect(), f = (e.clientX - r.left) / r.width, side = f < 0.35 ? -1 : f > 0.65 ? 1 : 0, now = Date.now();
+  if (side && side === lastTap.side && now - lastTap.t < 350) { lastTap = { t: now, side }; return seekBy(side * 10); }
+  lastTap = { t: now, side };
+  if (osc.pv.classList.contains("osc-show") && !els.video.paused) osc.pv.classList.remove("osc-show"); else wakeOsc();
+});
+els.video.addEventListener("dblclick", () => { if (!touchPic) toggleFs(); });
+
+// loading spinner, only when it takes noticeably long
+function spin(on) {
+  clearTimeout(osc.spinTimer);
+  if (on) osc.spinTimer = setTimeout(() => { osc.spin.hidden = false; }, 350); else osc.spin.hidden = true;
+}
+["loadstart", "waiting", "seeking"].forEach((n) => els.video.addEventListener(n, () => { if (state.cur) spin(true); }));
+["playing", "canplay", "seeked", "error", "emptied"].forEach((n) => els.video.addEventListener(n, () => spin(false)));
+
+// title and buttons on the lock screen, media keys
+function mediaInfo() {
+  if (!("mediaSession" in navigator) || !window.MediaMetadata) return;
+  const v = state.cur;
+  navigator.mediaSession.metadata = new MediaMetadata({ title: baseName(v.name), artist: v.folder || "VidShelf", artwork: v.thumb ? [{ src: v.thumb, sizes: "480x270", type: "image/jpeg" }] : [] });
+  const on = { previoustrack: () => step(-1), nexttrack: () => step(1), seekbackward: () => seekBy(-10), seekforward: () => seekBy(10), seekto: (d) => seekTo(d.seekTime) };
+  for (const [k, f] of Object.entries(on)) { try { navigator.mediaSession.setActionHandler(k, f); } catch (_) { /* not supported */ } }
 }
 
 function renderPlayerInfo() {
@@ -747,9 +966,9 @@ function cardMenu(v) {
 function playerMenu(v) {
   const vid = els.video;
   return [
-    { label: vid.paused ? "Play" : "Pause", run: () => (vid.paused ? vid.play().catch(() => {}) : vid.pause()) },
-    state.mode === "direct" && { label: "Loop", on: vid.loop, run: () => { vid.loop = !vid.loop; } },
-    document.pictureInPictureEnabled && { label: "Picture in picture", run: () => vid.requestPictureInPicture().catch(() => toast("Not available for this video yet")) },
+    { label: vid.paused ? "Play" : "Pause", run: togglePlay },
+    { label: "Loop", on: state.loop, run: toggleLoop },
+    document.pictureInPictureEnabled && { label: "Picture in picture", run: togglePip },
     "-",
     { label: "Download", run: () => download([v]) },
     { label: "Copy link", run: () => copyText(videoLink(v)) },
@@ -784,7 +1003,7 @@ cardAreas.forEach((area) => area.addEventListener("contextmenu", (e) => {
   if (v && ctx.el.hidden) openMenu(e.clientX, e.clientY, cardMenu(v));
 }));
 els.video.addEventListener("contextmenu", (e) => {
-  if (e.shiftKey || !state.cur || document.fullscreenElement) return;
+  if (e.shiftKey || !state.cur) return;
   e.preventDefault(); openMenu(e.clientX, e.clientY, playerMenu(state.cur));
 });
 // iPhones don't send a contextmenu event for a long press
@@ -1299,26 +1518,36 @@ document.addEventListener("keydown", (e) => {
     if (typing) { e.target.blur(); return; }
     if (!acct.menu.hidden) { acct.menu.hidden = true; return; }
     if (!$("#help").hidden) { $("#help").hidden = true; return; }
+    if (document.fullscreenElement) { document.exitFullscreen(); return; }
     if (state.cur) { closePlayer(); return; }
     if (state.selecting) { setSelecting(false); return; }
     return;
   }
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   if (state.cur) {
-    const onVideo = e.target === els.video;
+    const vid = els.video;
+    if (/^[jklmf,.<>90 ]$|^Arrow|^Home$|^End$/.test(e.key)) wakeOsc();
     switch (e.key) {
-      case "ArrowRight": if (!onVideo || state.mode === "transcode") { e.preventDefault(); seekBy(e.shiftKey ? 60 : 10); } break;
-      case "ArrowLeft": if (!onVideo || state.mode === "transcode") { e.preventDefault(); seekBy(e.shiftKey ? -60 : -10); } break;
+      case "ArrowRight": e.preventDefault(); seekBy(e.shiftKey ? 60 : 10); break;
+      case "ArrowLeft": e.preventDefault(); seekBy(e.shiftKey ? -60 : -10); break;
+      case "ArrowUp": case "ArrowDown":   // in the page these scroll
+        if (document.fullscreenElement) { e.preventDefault(); changeVolume(e.key === "ArrowUp" ? 0.05 : -0.05); } break;
+      case "0": changeVolume(0.05); break;
+      case "9": changeVolume(-0.05); break;
+      case "<": changeSpeed(-1); break;
+      case ">": changeSpeed(1); break;
+      case ",": frameStep(-1); break;
+      case ".": frameStep(1); break;
+      case "l": toggleLoop(); break;
+      case "Home": if (e.target.id === "oscSeek" || document.fullscreenElement) { e.preventDefault(); seekTo(0); } break;
       case "/": e.preventDefault(); closePlayer(); els.search.focus(); els.search.select(); break;
-      case " ": case "k": if (e.key === " " && e.target.closest("button, a")) break; if (!onVideo || e.key === "k") { e.preventDefault(); els.video.paused ? els.video.play() : els.video.pause(); } break;
+      case " ": case "k": if (e.key === " " && e.target.closest("button, a")) break; e.preventDefault(); togglePlay(); break;
       case "n": step(1); break;
       case "p": step(-1); break;
       case "r": playRandom(); break;
       case "t": e.preventDefault(); els.tagInput.focus(); break;
-      case "m": els.video.muted = !els.video.muted; break;
-      case "f":
-        if (document.fullscreenElement) document.exitFullscreen(); else els.video.requestFullscreen?.();
-        break;
+      case "m": vid.muted = !vid.muted; flash(vid.muted ? "Muted" : `Volume ${Math.round(vid.volume * 100)}%`); break;
+      case "f": toggleFs(); break;
     }
     return;
   }

@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -1358,6 +1358,69 @@ def r_media(h, vid):
     h.send_file(row["path"], MIME.get(ext, "application/octet-stream"), "private, max-age=3600", disp)
 
 
+def copies_video(row) -> bool:
+    """Live conversion can pass this picture through as it is (cheap)."""
+    return row["vcodec"] == "h264" and row["pix_fmt"] in (None, "yuv420p", "yuvj420p")
+
+
+def keyframes(path, start, length):
+    """Times of the keyframes around start, at most length seconds after it. May include earlier ones."""
+    def ask(*args):
+        r = run([CFG.ffprobe, "-v", "error", *args, "-of", "json", path], 20)
+        try:
+            return json.loads(r.stdout)
+        except (AttributeError, ValueError):
+            return {}
+
+    def num(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return None
+    # recordings (.ts) often don't start at zero
+    zero = num(ask("-show_entries", "format=start_time").get("format", {}).get("start_time")) or 0.0
+    d = ask("-select_streams", "v:0", "-read_intervals", f"{max(0.0, start) + zero:.3f}%+{length}",
+            "-show_entries", "packet=pts_time,flags")
+    times = [num(x.get("pts_time")) for x in d.get("packets", []) if "K" in x.get("flags", "")]
+    return sorted(max(0.0, x - zero) for x in times if x is not None)
+
+
+@route("GET", r"/api/videos/(\d+)/seekpoint")
+def r_seekpoint(h, vid):
+    """Where a live conversion can really start for a jump to t.
+
+    A picture that is passed through can only start at a keyframe, which may be
+    seconds away. Small videos are re-encoded instead, to hit the exact spot.
+    """
+    row = h.video_row(vid)
+    _check_in_roots(row["path"])
+    try:
+        t, cur = max(0.0, float(h.arg("t", "0"))), float(h.arg("from", "0"))
+    except ValueError:
+        raise ApiError(400, "bad time")
+    exact = {"start": t, "query": f"t={t:.3f}&encode=1"}
+    if t <= 0 or not copies_video(row):
+        return h.send_json(exact)
+    found = [k for k in keyframes(row["path"], t, 0.5) if k <= t + 0.5]
+    if not found:   # some formats only find the next one, so start looking earlier
+        found = [k for k in keyframes(row["path"], t - 15, 15.5) if k <= t + 0.5]
+    if not found:
+        return h.send_json(exact)
+    start = found[-1]
+    if t - start > 1.5 and (row["width"] or 0) * (row["height"] or 0) <= 1_000_000:
+        return h.send_json(exact)
+    if t > cur and start <= cur + 0.5:   # don't get stuck in front of a distant keyframe
+        later = [k for k in keyframes(row["path"], t, 30) if k > t]
+        if not later:
+            return h.send_json(exact)
+        start = later[0]
+    # Files with an index: aim a little past the keyframe, or ffmpeg may pick the one
+    # before. Streams without one: a little before it, as ffmpeg starts at the next.
+    stream = os.path.splitext(row["name"])[1].lower() in (".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".vob")
+    aim = max(0.0, start - 0.4) if stream else start + 0.2
+    h.send_json({"start": start, "query": f"t={aim:.3f}"})
+
+
 @route("GET", r"/stream/(\d+)")
 def r_stream(h, vid):
     """On-the-fly transcode to fragmented MP4 for formats browsers can't play."""
@@ -1372,7 +1435,7 @@ def r_stream(h, vid):
         cmd += ["-ss", f"{t:.3f}"]
     cmd += ["-i", row["path"], "-map", "0:v:0?", "-map", "0:a:0?", "-sn", "-dn"]
     force = h.arg("encode") == "1"
-    if row["vcodec"] == "h264" and row["pix_fmt"] in (None, "yuv420p", "yuvj420p") and not force:
+    if copies_video(row) and not force:
         cmd += ["-c:v", "copy"]
     else:
         cmd += ["-c:v", "libx264", "-preset", CFG.preset, "-crf", str(CFG.crf), "-pix_fmt", "yuv420p"]

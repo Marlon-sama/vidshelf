@@ -34,7 +34,7 @@ try { var t = JSON.parse(localStorage.getItem("vidshelf.theme")); if (t) documen
       <div><code>added:7d</code> <code>date:2024</code> <code>date&gt;2024-06-15</code></div>
       <div><code>is:untagged</code> <code>is:new</code> <code>is:watched</code> <code>is:broken</code></div>
       <div><code>"two words"</code> exact phrase</div>
-      <div class="keys">Keys: <kbd>/</kbd> search · <kbd>r</kbd> random · in player <kbd>←</kbd><kbd>→</kbd> seek, <kbd>n</kbd>/<kbd>p</kbd> next/prev, <kbd>t</kbd> tag, <kbd>f</kbd> fullscreen, <kbd>Esc</kbd> close</div>
+      <div class="keys">Keys: <kbd>/</kbd> search · <kbd>r</kbd> random · in player <kbd>space</kbd> pause, <kbd>←</kbd><kbd>→</kbd> seek, <kbd>9</kbd>/<kbd>0</kbd> volume, <kbd>&lt;</kbd>/<kbd>&gt;</kbd> speed, <kbd>,</kbd>/<kbd>.</kbd> frame step, <kbd>n</kbd>/<kbd>p</kbd> next/prev, <kbd>l</kbd> loop, <kbd>t</kbd> tag, <kbd>f</kbd> fullscreen, <kbd>Esc</kbd> close</div>
     </div>
   </div>
   <div class="top-actions">
@@ -139,13 +139,32 @@ try { var t = JSON.parse(localStorage.getItem("vidshelf.theme")); if (t) documen
 <div id="player" class="watch" tabindex="-1" hidden>
   <div id="watchCol" class="watch-col">
     <button id="pClose" class="link-btn watch-back" title="Back to the videos (Esc)"><svg viewBox="0 0 24 24" width="17" height="17"><path d="M15 5l-7 7 7 7" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</button>
-    <div class="pv">
-      <video id="video" controls playsinline preload="metadata"></video>
-      <div id="tcBar" class="tc-bar" hidden>
-        <span class="tc-badge" title="This file is converted live for your browser">Transcoding</span>
-        <span id="tcTime">0:00</span>
-        <input type="range" id="tcSeek" min="0" step="1" value="0" aria-label="Position">
-        <span id="tcDur">0:00</span>
+    <div id="pv" class="pv osc-show">
+      <video id="video" playsinline preload="metadata"></video>
+      <div id="oscSpin" class="osc-spin" hidden></div>
+      <div id="oscFlash" class="osc-flash" aria-hidden="true"></div>
+      <div id="osc" class="osc">
+        <div id="oscTitle" class="osc-title"></div>
+        <button id="oscBig" class="osc-big" aria-label="Play or pause"></button>
+        <div class="osc-bottom">
+          <div id="oscSeek" class="osc-seek" role="slider" tabindex="0" aria-label="Position" aria-valuemin="0">
+            <div class="osc-track"><i id="oscBuf" class="buf"></i><i id="oscHover" class="hov"></i><i id="oscPos" class="pos"></i></div>
+            <b id="oscKnob"></b>
+            <div id="oscTip" class="osc-tip" hidden><div id="oscShot"></div><span id="oscTipTime"></span></div>
+          </div>
+          <div class="osc-row">
+            <button id="oscPrev" title="Previous (p)" aria-label="Previous"></button>
+            <button id="oscPlay" title="Play / pause (space)" aria-label="Play or pause"></button>
+            <button id="oscNext" title="Next (n)" aria-label="Next"></button>
+            <span class="osc-vol"><button id="oscMute" title="Mute (m)" aria-label="Mute"></button><input id="oscVol" type="range" min="0" max="1" step="0.01" aria-label="Volume"></span>
+            <button id="oscTime" class="osc-time" title="Show time left"></button>
+            <span id="tcBar" class="osc-badge" title="Your browser can't play this format, so the server converts it while you watch" hidden>Converting</span>
+            <span class="osc-gap"></span>
+            <button id="oscSpeed" class="osc-text" title="Speed (&lt; and &gt;)" aria-haspopup="menu">1×</button>
+            <button id="oscPip" title="Picture in picture" aria-label="Picture in picture" hidden></button>
+            <button id="oscFs" title="Fullscreen (f)" aria-label="Fullscreen"></button>
+          </div>
+        </div>
       </div>
     </div>
     <h1 id="pTitle"></h1>
