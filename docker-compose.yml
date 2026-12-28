@@ -1,8 +1,8 @@
 services:
   vidshelf:
-    # Prebuilt image from GitHub. Replace YOUR_GITHUB_USER with your GitHub user name.
+    # Prebuilt image from GitHub.
     # Update with:  docker compose pull && docker compose up -d
-    image: ghcr.io/YOUR_GITHUB_USER/vidshelf:latest
+    image: ghcr.io/marlon-sama/vidshelf:latest
     # To build from this folder instead, comment out "image:" above and uncomment:
     # build: .
     container_name: vidshelf

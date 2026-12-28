@@ -21,10 +21,10 @@ No libraries to install: it only needs Python 3.9+ and ffmpeg.
 
 ### Option A: Docker Compose with the prebuilt image (recommended)
 
-GitHub builds a fresh image (`ghcr.io/YOUR_GITHUB_USER/vidshelf`) every time code is pushed to `main`, for both normal x86 servers and ARM boxes like a Raspberry Pi.
+GitHub builds a fresh image (`ghcr.io/marlon-sama/vidshelf`) every time code is pushed to `main`, for both normal x86 servers and ARM boxes like a Raspberry Pi.
 
 1. On your server, put `docker-compose.yml` in a folder, for example `~/vidshelf`. That file is all you need there.
-2. In it, set your GitHub user name in the `image:` line and change `/srv/videos` to your video folder.
+2. In it, change `/srv/videos` to your video folder.
 3. Start it:
    ```sh
    docker compose up -d
@@ -42,9 +42,9 @@ To update automatically every night at 4:00, add this with `crontab -e`:
 0 4 * * * cd ~/vidshelf && docker compose pull -q && docker compose up -d
 ```
 
-To run a fixed version instead of the newest, push a tag like `v1.1.0` and use `image: ghcr.io/YOUR_GITHUB_USER/vidshelf:1.1.0`.
+To run a fixed version instead of the newest, push a tag like `v1.1.0` and use `image: ghcr.io/marlon-sama/vidshelf:1.1.0`.
 
-If `docker compose pull` says *unauthorized* or *denied*, the image is private. Either make it public (GitHub → your profile → *Packages* → *vidshelf* → *Package settings* → *Change visibility*), or log in once on the server with `docker login ghcr.io -u YOUR_GITHUB_USER`, using a token with the `read:packages` scope as the password.
+If `docker compose pull` says *unauthorized* or *denied*, the image is private. Either make it public (GitHub → your profile → *Packages* → *vidshelf* → *Package settings* → *Change visibility*), or log in once on the server with `docker login ghcr.io -u marlon-sama`, using a token with the `read:packages` scope as the password.
 
 To build the image yourself instead, uncomment `build: .` in `docker-compose.yml`, comment out `image:`, and run `docker compose up -d --build` in a full copy of this repository.
 
