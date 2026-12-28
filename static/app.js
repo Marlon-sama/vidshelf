@@ -103,7 +103,7 @@ function reset() {
   state.gen++; state.offset = 0; state.items = []; state.byId.clear(); state.done = false; state.loading = false;
   if (state.sort === "random") state.seed = newSeed();
   els.grid.innerHTML = ""; els.empty.hidden = true;
-  writeHash(); loadMore();
+  writeHash(); loadMore(); updateFilters();
 }
 
 async function loadMore() {
@@ -396,6 +396,7 @@ els.folderFilter.addEventListener("input", renderFolders);
 
 // ---------- status ----------
 function renderStatus() {
+  $("#filterClose").textContent = `Show ${state.total.toLocaleString()} video${state.total === 1 ? "" : "s"}`;
   const st = state.status;
   const parts = [];
   parts.push(`<span><b>${state.total.toLocaleString()}</b> ${state.q ? "matching" : "videos"}${state.q && st ? ` of ${st.videos.toLocaleString()}` : ""}</span>`);
@@ -635,6 +636,110 @@ acct.form.addEventListener("submit", async (e) => {
     f.reset(); acct.dlg.close(); toast("Login updated. Other devices were logged out.");
   } catch (err) { fail(err.message); }
 });
+
+// ---------- filter panel ----------
+// The panel only edits "key:value" words in the search text, so filters combine
+// with everything else and end up in the address bar.
+const GROUPS = [
+  { key: "dur", alias: ["length"], title: "Length", range: "min", names: { "-1m": "Under 1 min", "1m-5m": "1–5 min", "5m-20m": "5–20 min", "20m-1h": "20–60 min", "1h-": "Over 1 hour" } },
+  { key: "res", title: "Resolution", names: { "4k": "4K", sd: "SD" } },
+  { key: "shape", title: "Orientation", names: { landscape: "Landscape", portrait: "Portrait", square: "Square" } },
+  { key: "ratio", alias: ["aspect"], title: "Aspect ratio", names: { other: "Other" } },
+  { key: "format", alias: ["ext"], title: "Format", name: (v) => v.toUpperCase() },
+  { key: "codec", alias: ["video"], title: "Video codec", names: { h264: "H.264", hevc: "H.265 / HEVC", mpeg4: "MPEG-4 / XviD", mpeg2video: "MPEG-2", mpeg1video: "MPEG-1" }, name: (v) => v.toUpperCase() },
+  { key: "audio", title: "Audio", names: { none: "No sound" }, name: (v) => v.toUpperCase() },
+  { key: "size", title: "File size", range: "MB", names: { "-10m": "Under 10 MB", "10m-100m": "10–100 MB", "100m-1g": "100 MB–1 GB", "1g-5g": "1–5 GB", "5g-": "Over 5 GB" } },
+  { key: "added", title: "Added", single: true, names: { "1d": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days", "365d": "Last year" } },
+  { key: "date", title: "File date", range: "date", names: {} },
+  { key: "is", title: "Status", names: { new: "Not watched", watched: "Watched", untagged: "Untagged", broken: "No preview" } },
+];
+const filt = { btn: $("#filterBtn"), count: $("#filterCount"), panel: $("#filters"), box: $("#filterGroups"), open: false, seq: 0, data: {} };
+const groupKeys = (g) => [g.key, ...(g.alias || [])];
+function isGroupTok(g, t) { const m = t.toLowerCase().match(/^([a-z]+)(:|[<>])/); return !!m && groupKeys(g).includes(m[1]); }
+function groupValues(g) {
+  return tokens(state.q).filter((t) => isGroupTok(g, t) && t.includes(":") && !/[<>]/.test(t))
+    .flatMap((t) => t.slice(t.indexOf(":") + 1).toLowerCase().split(",").filter(Boolean));
+}
+function setGroupValues(g, vals) {
+  const toks = tokens(state.q).filter((t) => !isGroupTok(g, t));
+  if (g.key === "is") vals.forEach((v) => toks.push("is:" + v));   // these combine with AND
+  else if (vals.length) toks.push(`${g.key}:${vals.join(",")}`);
+  setQuery(toks.join(" "));
+}
+filt.box.innerHTML = GROUPS.map((g, i) => `<fieldset class="fgroup" data-i="${i}"><legend>${g.title}</legend><div class="fopts"></div>${
+  !g.range ? "" : g.range === "date"
+    ? `<div class="frange"><input type="date" data-end="0" aria-label="File date from"><span>to</span><input type="date" data-end="1" aria-label="File date to"></div>`
+    : `<div class="frange"><input type="number" min="0" step="any" inputmode="decimal" placeholder="from" data-end="0" aria-label="${g.title} from"><span>to</span><input type="number" min="0" step="any" inputmode="decimal" placeholder="to" data-end="1" aria-label="${g.title} to"><span>${g.range}</span></div>`}</fieldset>`).join("");
+
+function updateFilters() {
+  const n = tokens(state.q).filter((t) => GROUPS.some((g) => isGroupTok(g, t.replace(/^-/, "")))).length;
+  filt.count.hidden = !n; filt.count.textContent = n;
+  $("#filterClear").disabled = !n;
+  if (!filt.open) return;
+  renderFilters();
+  const seq = ++filt.seq;
+  api("/api/facets?" + new URLSearchParams({ q: state.q })).then((d) => { if (seq === filt.seq) { filt.data = d; renderFilters(); } }).catch(() => {});
+}
+function customRange(g, vals) {
+  // the single range that isn't one of the ready-made options, as [from, to]
+  const v = vals.find((x) => !(x in g.names));
+  if (!v) return ["", ""];
+  if (g.range === "date") {
+    if (!v.includes("..")) return /^\d{4}-\d\d-\d\d$/.test(v) ? [v, v] : ["", ""];
+    return v.split("..");
+  }
+  const unit = g.key === "dur" ? { s: 1 / 60, m: 1, h: 60, "": 1 } : { k: 1 / 1024, m: 1, g: 1024, t: 1048576, "": 1 };
+  return v.split("-").concat("").slice(0, 2).map((x) => { const m = x.match(/^([\d.]+)([a-z]?)/); return m && m[2] in unit ? String(+(m[1] * unit[m[2]]).toFixed(2)) : ""; });
+}
+function renderFilters() {
+  const focus = document.activeElement && document.activeElement.closest && document.activeElement.closest(".fopt");
+  const back = focus && [focus.closest(".fgroup").dataset.i, focus.dataset.v];
+  GROUPS.forEach((g, i) => {
+    const el = filt.box.children[i], vals = groupValues(g);
+    const opts = (filt.data[g.key] || []).slice();
+    vals.forEach((v) => { if (!g.range && !opts.some((o) => o.value === v)) opts.push({ value: v, count: 0 }); });
+    el.querySelector(".fopts").innerHTML = opts.map((o) => {
+      const on = vals.includes(o.value);
+      const label = (g.names && g.names[o.value]) || (g.name ? g.name(o.value) : o.value);
+      return `<button class="fopt${on ? " on" : ""}${o.count || on ? "" : " zero"}" data-v="${esc(o.value)}" aria-pressed="${on}">${esc(label)} <i>${o.count.toLocaleString()}</i></button>`;
+    }).join("");
+    if (g.range) {
+      const r = customRange(g, vals);
+      el.querySelectorAll(".frange input").forEach((inp, k) => { if (inp !== document.activeElement) inp.value = r[k] || ""; });
+    }
+  });
+  if (back) { const b = [...filt.box.children[back[0]].querySelectorAll(".fopt")].find((x) => x.dataset.v === back[1]); if (b) b.focus(); }
+}
+filt.box.addEventListener("click", (e) => {
+  const b = e.target.closest(".fopt"); if (!b) return;
+  const g = GROUPS[+b.closest(".fgroup").dataset.i], v = b.dataset.v;
+  let vals = groupValues(g);
+  if (vals.includes(v)) vals = vals.filter((x) => x !== v);
+  else {
+    if (g.single) vals = [];
+    if (g.range) vals = vals.filter((x) => x in g.names);   // ready-made options replace a custom range
+    if (v === "new" || v === "watched") vals = vals.filter((x) => !["new", "unwatched", "watched"].includes(x));
+    vals.push(v);
+  }
+  setGroupValues(g, vals);
+});
+filt.box.addEventListener("change", (e) => {
+  const box = e.target.closest(".frange"); if (!box) return;
+  const g = GROUPS[+box.closest(".fgroup").dataset.i];
+  let [a, b] = [...box.querySelectorAll("input")].map((x) => x.value);
+  if (a && b && (g.range === "date" ? a > b : +a > +b)) [a, b] = [b, a];
+  if (!a && !b) return setGroupValues(g, []);
+  const u = g.range === "date" ? "" : "m";
+  setGroupValues(g, [g.range === "date" ? `${a}..${b}` : `${a ? a + u : ""}-${b ? b + u : ""}`]);
+});
+function toggleFilters(on) {
+  filt.open = on; filt.panel.hidden = !on;
+  filt.btn.classList.toggle("on", on); filt.btn.setAttribute("aria-expanded", on);
+  if (on) { updateFilters(); window.scrollTo({ top: 0 }); }
+}
+filt.btn.onclick = () => toggleFilters(!filt.open);
+$("#filterClose").onclick = () => toggleFilters(false);
+$("#filterClear").onclick = () => setQuery(tokens(state.q).filter((t) => !GROUPS.some((g) => isGroupTok(g, t.replace(/^-/, "")))).join(" "));
 
 // ---------- upload ----------
 const up = {

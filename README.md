@@ -8,6 +8,7 @@ A small self-hosted web app for a folder full of random videos. Point it at one 
 - **uploads** from the browser into any of your folders, with progress and automatic resume after a dropped connection
 - **login page** with your own username and password
 - **tags**: add them in the player or tag many videos at once, then filter, rename, merge or delete them in the sidebar
+- **filters** for length, resolution, orientation, aspect ratio, format, codecs, file size, dates and watch status, with live counts
 - **search** across file names, folders and tags, with a few operators (see below)
 - **Surprise me**: plays a random video from whatever you're currently filtering
 - watch counts, a "not watched yet" dot, sorting (newest, name, length, size, most watched, shuffle…)
@@ -110,11 +111,19 @@ Videos are sent in pieces of 8 MB. Behind nginx, allow that with `client_max_bod
 | `#cats` or `tag:cats` | has the tag `cats` |
 | `-word`, `-#tag` | excludes |
 | `folder:holiday/2019` | inside that folder (at any depth) |
-| `dur>10m`, `dur<30s`, `dur>=1h` | by length |
+| `dur>10m`, `dur<30s`, `dur:5m-20m` | by length |
+| `size>1g`, `size:100m-500m` | by file size |
+| `res:4k`, `res>=1080p`, `res:720p,sd` | by resolution (`sd`, `720p`, `1080p`, `1440p`, `4k`) |
+| `shape:portrait` | `landscape`, `portrait` or `square` |
+| `ratio:16:9`, `ratio:2.39:1` | by aspect ratio, within about 3% |
+| `format:mp4,mkv` | by file extension |
+| `codec:h264`, `audio:aac`, `audio:none` | by video or audio codec, or no sound |
+| `added:7d` | added to VidShelf in the last 7 days (`h`, `d`, `w`, `m`, `y`) |
+| `date:2024`, `date>2024-06-15`, `date:2024-01-01..2024-03-31` | by file date |
 | `is:untagged`, `is:new`, `is:watched`, `is:broken` | status filters |
 | `"two words"` | exact phrase |
 
-Terms combine with AND. Click a tag in the sidebar to add it to the search; Shift-click excludes it. The search and sort settings are kept in the URL, so you can bookmark them.
+The **Filters** button in the search box writes these for you. Commas mean "any of these"; separate terms combine with AND. Click a tag in the sidebar to add it to the search; Shift-click excludes it. The search and sort settings are kept in the URL, so you can bookmark them.
 
 **Keyboard:** `/` search · `r` random · in the player: `←`/`→` ±10 s (Shift for ±60 s), `space` play/pause, `n`/`p` next/previous, `t` add tag, `f` fullscreen, `m` mute, `Esc` close.
 

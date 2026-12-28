@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS sessions(
 def connect() -> sqlite3.Connection:
     con = sqlite3.connect(CFG.db_path, timeout=30, check_same_thread=False)
     con.row_factory = sqlite3.Row
+    con.create_function("file_ext", 1, lambda n: os.path.splitext(n or "")[1][1:].lower(), deterministic=True)
     con.execute("PRAGMA foreign_keys=ON")
     con.execute("PRAGMA synchronous=NORMAL")
     return con
@@ -637,11 +638,192 @@ def tokenize(q: str):
         return q.split()
 
 
-_DUR_RX = re.compile(r"dur(>=|<=|>|<)(\d+(?:\.\d+)?)([smh]?)", re.I)
 _HAS_TAG = "EXISTS (SELECT 1 FROM video_tags vt JOIN tags t ON t.id=vt.tag_id WHERE vt.video_id=v.id AND t.name {op} ?{esc})"
 
 
-def build_filter(q: str, include_hidden: bool = False):
+# Filters look like "key:value". Several values separated by commas mean "any of
+# these"; different filters combine with AND. The Filters panel in the web page
+# writes the same text into the search box.
+
+_FILTER_KEYS = {
+    "dur": "dur", "length": "dur", "size": "size", "res": "res", "ratio": "ratio", "aspect": "ratio",
+    "shape": "shape", "format": "format", "ext": "format", "codec": "codec", "video": "codec", "audio": "audio",
+    "added": "added", "date": "date", "is": "is",
+}
+_CMP_RX = re.compile(r"(dur|length|size|res|date|added)(>=|<=|>|<)(.+)")
+_CODEC_ALIAS = {"h.264": "h264", "avc": "h264", "x264": "h264", "h.265": "hevc", "h265": "hevc", "x265": "hevc",
+                "xvid": "mpeg4", "divx": "mpeg4", "mpeg2": "mpeg2video", "mpeg1": "mpeg1video"}
+_DUR_UNIT = {"s": 1, "m": 60, "h": 3600}
+_SIZE_UNIT = {"k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}
+_AGE_UNIT = {"h": 3600, "d": 86400, "w": 7 * 86400, "m": 30 * 86400, "y": 365 * 86400}
+
+_ASPECT = "(v.width*1.0/v.height)"
+_HAS_DIM = "(v.width>0 AND v.height>0)"
+RATIOS = {   # name: lowest and highest width/height that count as it
+    "21:9": (2.15, 2.60), "16:9": (1.72, 1.86), "4:3": (1.29, 1.38),
+    "3:4": (0.725, 0.775), "9:16": (0.54, 0.58),
+}
+# By either side, so a 1920x800 film counts as 1080p and an upright phone video too.
+RES_LEVELS = {"sd": 0, "720p": 1, "1080p": 2, "1440p": 3, "4k": 4}
+_RES_ALIAS = {"hd": "720p", "fhd": "1080p", "fullhd": "1080p", "2k": "1440p", "qhd": "1440p", "uhd": "4k",
+              "2160p": "4k", "480p": "sd", "720": "720p", "1080": "1080p", "1440": "1440p", "2160": "4k"}
+_RES_LEVEL = ("(CASE WHEN v.width IS NULL OR v.height IS NULL THEN NULL "
+              "WHEN max(v.width,v.height)>=3500 OR min(v.width,v.height)>=2000 THEN 4 "
+              "WHEN max(v.width,v.height)>=2400 OR min(v.width,v.height)>=1400 THEN 3 "
+              "WHEN max(v.width,v.height)>=1800 OR min(v.width,v.height)>=1000 THEN 2 "
+              "WHEN max(v.width,v.height)>=1200 OR min(v.width,v.height)>=700 THEN 1 ELSE 0 END)")
+
+
+class BadFilter(ValueError):
+    pass
+
+
+def _seconds(s) -> float:
+    m = re.fullmatch(r"(?:(\d+):)?(\d+):(\d\d)", s)
+    if m:
+        return int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        return float(s) * 60
+    if re.fullmatch(r"(\d+(\.\d+)?[smh])+", s):
+        return sum(float(n) * _DUR_UNIT[u] for n, u in re.findall(r"([\d.]+)([smh])", s))
+    raise BadFilter(s)
+
+
+def _bytes(s) -> float:
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(?:([kmgt])i?b?)?", s)
+    if not m:
+        raise BadFilter(s)
+    return float(m.group(1)) * _SIZE_UNIT[m.group(2) or "m"]
+
+
+def _day(s):
+    """'2024', '2024-06' or '2024-06-15' -> (start, end) as timestamps."""
+    m = re.fullmatch(r"(\d{4})(?:-(\d\d?))?(?:-(\d\d?))?", s)
+    if not m:
+        raise BadFilter(s)
+    y, mo, d = int(m.group(1)), int(m.group(2) or 1), int(m.group(3) or 1)
+    try:
+        time.strptime(f"{y}-{mo}-{d}", "%Y-%m-%d")
+        nxt = (y, mo, d + 1) if m.group(3) else (y, mo + 1, 1) if m.group(2) else (y + 1, 1, 1)
+        return (time.mktime((y, mo, d, 0, 0, 0, 0, 0, -1)), time.mktime(nxt + (0, 0, 0, 0, 0, -1)))
+    except (ValueError, OverflowError):
+        raise BadFilter(s)
+
+
+def _age(s) -> float:
+    m = re.fullmatch(r"(\d{1,5})([hdwmy]?)", s)
+    if not m:
+        raise BadFilter(s)
+    return time.time() - int(m.group(1)) * _AGE_UNIT[m.group(2) or "d"]
+
+
+def _res_level(s) -> int:
+    s = _RES_ALIAS.get(s, s)
+    if s not in RES_LEVELS:
+        raise BadFilter(s)
+    return RES_LEVELS[s]
+
+
+def _between(col, lo, hi):
+    parts, params = [], []
+    if lo is not None:
+        parts.append(f"{col} >= ?")
+        params.append(lo)
+    if hi is not None:
+        parts.append(f"{col} < ?")
+        params.append(hi)
+    if not parts:
+        raise BadFilter("empty range")
+    return "(" + " AND ".join(parts) + ")", params
+
+
+def filter_value(key, val):
+    """SQL and params for one value of a filter. Raises BadFilter for nonsense."""
+    if key in ("dur", "size"):
+        lo, dash, hi = val.partition("-")
+        if not dash:
+            raise BadFilter(val)
+        conv = _seconds if key == "dur" else _bytes
+        return _between("v.duration" if key == "dur" else "v.size", conv(lo) if lo else None, conv(hi) if hi else None)
+    if key == "res":
+        return f"{_RES_LEVEL} = ?", [_res_level(val)]
+    if key == "ratio":
+        if val == "other":
+            return (f"({_HAS_DIM} AND NOT (" + " OR ".join([f"{_ASPECT} BETWEEN ? AND ?"] * len(RATIOS)) + "))",
+                    [x for r in RATIOS.values() for x in r])
+        if val in RATIOS:
+            lo, hi = RATIOS[val]
+        else:
+            m = re.fullmatch(r"(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)", val)
+            if not m or not float(m.group(1)) or not float(m.group(2)):
+                raise BadFilter(val)
+            r = float(m.group(1)) / float(m.group(2))
+            lo, hi = r * 0.97, r * 1.03
+        return f"({_HAS_DIM} AND {_ASPECT} BETWEEN ? AND ?)", [lo, hi]
+    if key == "shape":
+        cond = {"landscape": "> 1.03", "portrait": "< 0.97", "square": "BETWEEN 0.97 AND 1.03"}.get(val)
+        if not cond:
+            raise BadFilter(val)
+        return f"({_HAS_DIM} AND {_ASPECT} {cond})", []
+    if key == "format":
+        return "file_ext(v.name) = ?", [val.lstrip(".")]
+    if key == "codec":
+        return "v.vcodec = ?", [_CODEC_ALIAS.get(val, val)]
+    if key == "audio":
+        if val == "none":
+            return "(v.acodec IS NULL AND v.state=1)", []
+        return "v.acodec = ?", [val]
+    if key == "added":
+        return "v.added >= ?", [_age(val)]
+    if key == "date":
+        lo, dots, hi = val.partition("..")
+        if not dots:
+            return _between("v.mtime", *_day(val))
+        return _between("v.mtime", _day(lo)[0] if lo else None, _day(hi)[1] if hi else None)
+    if key == "is":
+        clause = {"untagged": "NOT EXISTS (SELECT 1 FROM video_tags vt WHERE vt.video_id=v.id)",
+                  "new": "v.views=0", "unwatched": "v.views=0", "watched": "v.views>0", "broken": "v.state=2"}.get(val)
+        if clause:
+            return f"({clause})", []
+    raise BadFilter(val)
+
+
+def _compare(key, op, val):
+    if key == "dur":
+        return f"v.duration {op} ?", [_seconds(val)]
+    if key == "size":
+        return f"v.size {op} ?", [_bytes(val)]
+    if key == "res":
+        return f"{_RES_LEVEL} {op} ?", [_res_level(val)]
+    if key == "added":   # added<7d: less than 7 days ago
+        return f"v.added {op.translate(str.maketrans('<>', '><'))} ?", [_age(val)]
+    start, end = _day(val)
+    return f"v.mtime {'>=' if op in ('>', '>=') else '<'} ?", [end if op in (">", "<=") else start]
+
+
+def parse_filter(low):
+    """(key, sql, params) if the lowercase token is a filter, else None. sql is None while it's incomplete."""
+    m = _CMP_RX.fullmatch(low)
+    try:
+        if m:
+            key = _FILTER_KEYS[m.group(1)]
+            sql, params = _compare(key, m.group(2), m.group(3))
+            return key, sql, params
+        name, colon, rest = low.partition(":")
+        key = _FILTER_KEYS.get(name)
+        if not colon or not key:
+            return None
+        vals = [x for x in rest.split(",") if x][:50]
+        if not vals:
+            return key, None, []
+        parts = [filter_value(key, x) for x in vals]
+        return key, "(" + " OR ".join(p[0] for p in parts) + ")", [x for p in parts for x in p[1]]
+    except BadFilter:
+        return key, "0", []   # not a value we understand: matches nothing
+
+
+def build_filter(q: str, include_hidden: bool = False, skip=None):
+    """WHERE clause for a search. skip leaves out one kind of filter (used for the counts)."""
     where, params = ["v.missing=0"], []
     if not include_hidden:
         hc, hp = hidden_clause()
@@ -653,7 +835,7 @@ def build_filter(q: str, include_hidden: bool = False):
         if tok.startswith("-") and len(tok) > 1:
             neg, tok = True, tok[1:]
         low = tok.lower()
-        m = _DUR_RX.fullmatch(low)
+        flt = parse_filter(low)
         if low.startswith("tag:") or tok.startswith("#"):
             name = norm_tag(tok[4:] if low.startswith("tag:") else tok[1:])
             if not name:
@@ -666,24 +848,53 @@ def build_filter(q: str, include_hidden: bool = False):
                 continue
             clause = "(v.rel LIKE ? ESCAPE '\\' OR v.rel LIKE ? ESCAPE '\\')"
             params += [like_escape(f) + "/%", "%/" + like_escape(f) + "/%"]
-        elif low == "is:untagged":
-            clause = "NOT EXISTS (SELECT 1 FROM video_tags vt WHERE vt.video_id=v.id)"
-        elif low in ("is:new", "is:unwatched"):
-            clause = "v.views=0"
-        elif low == "is:watched":
-            clause = "v.views>0"
-        elif low == "is:broken":
-            clause = "v.state=2"
-        elif m:
-            mult = {"": 60, "s": 1, "m": 60, "h": 3600}[m.group(3)]
-            clause = f"v.duration {m.group(1)} ?"
-            params.append(float(m.group(2)) * mult)
+        elif flt:
+            key, clause, fp = flt
+            if clause is None or (key == skip and not neg):
+                continue
+            params += fp
         else:
             pat = "%" + like_escape(tok) + "%"
             clause = "(v.rel LIKE ? ESCAPE '\\' OR " + _HAS_TAG.format(op="LIKE", esc=" ESCAPE '\\'") + ")"
             params += [pat, pat]
-        where.append(f"NOT {clause}" if neg else clause)
+        # COALESCE: "-codec:h264" should keep videos whose codec is unknown
+        where.append(f"NOT COALESCE({clause}, 0)" if neg else clause)
     return " AND ".join(where), params
+
+
+# What the Filters panel offers. Formats and codecs come from the library itself.
+FACETS = {
+    "dur": ["-1m", "1m-5m", "5m-20m", "20m-1h", "1h-"],
+    "res": ["4k", "1440p", "1080p", "720p", "sd"],
+    "shape": ["landscape", "portrait", "square"],
+    "ratio": ["16:9", "21:9", "4:3", "9:16", "3:4", "other"],
+    "size": ["-10m", "10m-100m", "100m-1g", "1g-5g", "5g-"],
+    "added": ["1d", "7d", "30d", "365d"],
+    "is": ["new", "watched", "untagged", "broken"],
+}
+FACET_COLUMNS = {"format": "file_ext(v.name)", "codec": "v.vcodec", "audio": "v.acodec"}
+
+
+def facet_counts(con, q):
+    """For each filter: how many videos each option would show, given the rest of the search."""
+    out = {}
+    for key, values in FACETS.items():
+        where, params = build_filter(q, skip=key)
+        parts = [filter_value(key, x) for x in values]
+        sums = ", ".join(f"COUNT(CASE WHEN {p[0]} THEN 1 END)" for p in parts)
+        row = con.execute(f"SELECT {sums} FROM videos v WHERE {where}", [x for p in parts for x in p[1]] + params).fetchone()
+        out[key] = [{"value": x, "count": n} for x, n in zip(values, row)]
+    for key, col in FACET_COLUMNS.items():
+        where, params = build_filter(q, skip=key)
+        out[key] = [{"value": r[0], "count": r[1]} for r in con.execute(
+            f"SELECT {col} AS x, COUNT(*) AS n FROM videos v WHERE {where} AND {col} IS NOT NULL "
+            "GROUP BY x ORDER BY n DESC, x LIMIT 40", params)]
+        if key == "audio":
+            silent = filter_value("audio", "none")[0]
+            n = con.execute(f"SELECT COUNT(*) FROM videos v WHERE {where} AND {silent}", params).fetchone()[0]
+            if n:
+                out[key].append({"value": "none", "count": n})
+    return out
 
 
 SORTS = {
@@ -695,6 +906,8 @@ SORTS = {
     "duration": "v.duration DESC, v.id",
     "duration_asc": "v.duration IS NULL, v.duration ASC, v.id",
     "size": "v.size DESC, v.id",
+    "size_asc": "v.size ASC, v.id",
+    "res": "v.width IS NULL, v.width*v.height DESC, v.id",
     "views": "v.views DESC, v.last_viewed DESC, v.id",
     "recent": "v.last_viewed IS NULL, v.last_viewed DESC, v.id",
     "folder": "v.rel COLLATE NOCASE ASC, v.id",
@@ -1454,6 +1667,11 @@ def r_thumbs(h):
     rows = h.db().execute(f"SELECT {LIST_COLS} FROM videos v WHERE v.id IN ({','.join('?' * len(ids))})",
                           ids).fetchall()
     h.send_json({"items": [item(r) for r in rows if r["state"] != 0]})
+
+
+@route("GET", r"/api/facets")
+def r_facets(h):
+    h.send_json(facet_counts(h.db(), h.arg("q", "")))
 
 
 @route("GET", r"/api/random")

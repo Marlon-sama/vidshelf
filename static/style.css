@@ -42,6 +42,11 @@ kbd { border: 1px solid var(--line); border-bottom-width: 2px; padding: 0 4px; b
 .search input:focus { border-color: var(--accent); }
 .search-ico { position: absolute; left: 12px; top: 10px; color: var(--muted); }
 .help-btn { position: absolute; right: 6px; top: 6px; width: 26px; height: 26px; border-radius: 50%; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+.search input { padding-right: 132px; }
+.search input::-webkit-search-cancel-button { display: none; }
+.filter-btn { position: absolute; right: 34px; top: 5px; height: 28px; display: inline-flex; align-items: center; gap: 5px; padding: 0 10px; border: 0; border-radius: 14px; background: var(--line); cursor: pointer; font-size: 13px; }
+.filter-btn:hover, .filter-btn.on { background: #3c4352; }
+.fcount { min-width: 17px; padding: 0 4px; border-radius: 9px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; line-height: 17px; text-align: center; }
 .help-btn:hover { background: var(--line); color: var(--text); }
 .help {
   position: absolute; top: 46px; left: 0; right: 0; z-index: 30; padding: 12px 14px;
@@ -222,6 +227,26 @@ dialog::backdrop { background: rgba(5,6,8,.7); }
 .account-menu button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 7px; background: none; text-align: left; cursor: pointer; }
 .account-menu button:hover { background: var(--panel2); }
 
+/* ---------- filter panel ---------- */
+.filters { margin-bottom: 16px; padding: 16px 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+.filter-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 18px 28px; }
+.fgroup { margin: 0; padding: 0; border: 0; min-width: 0; }
+.fgroup legend { padding: 0 0 7px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.fopts { display: flex; flex-wrap: wrap; gap: 6px; }
+.fopt { padding: 4px 10px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel2); cursor: pointer; font-size: 13px; }
+.fopt i { font-style: normal; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; margin-left: 2px; }
+.fopt:hover { border-color: #56607a; }
+.fopt.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.fopt.on i { color: inherit; font-weight: 400; }
+.fopt.zero { opacity: .45; }
+.frange { display: flex; align-items: center; gap: 7px; margin-top: 8px; color: var(--muted); font-size: 13px; }
+.fopts:empty + .frange { margin-top: 0; }
+.frange input { width: 76px; height: 32px; padding: 0 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel2); color: var(--text); outline: none; }
+.frange input[type=date] { width: 138px; }
+.frange input:focus { border-color: var(--accent); }
+.filter-foot { position: sticky; bottom: 0; display: flex; gap: 8px; margin: 10px -18px -16px; padding: 12px 18px; background: var(--panel); border-top: 1px solid var(--line); border-radius: 0 0 12px 12px; }
+.btn:disabled { opacity: .5; cursor: default; }
+
 /* ---------- upload ---------- */
 .upload-card { max-width: 520px; max-height: min(90vh, 720px); overflow-y: auto; }
 .upload-card h2 { margin-bottom: 16px; }
@@ -264,6 +289,8 @@ dialog::backdrop { background: rgba(5,6,8,.7); }
   :root { --top: 100px; }
   .top { flex-wrap: wrap; align-content: center; gap: 6px; padding: 0 8px; }
   .top-actions { margin-left: auto; gap: 6px; }
+  .filter-groups { grid-template-columns: 1fr; }
+  .frange input, .search input { font-size: 16px; }
   .search { order: 5; flex: 1 0 100%; max-width: none; }
   #selectBtn { display: none; }
   #uploadBtn:not(.busy) span { display: none; }

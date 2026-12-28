@@ -16,13 +16,20 @@
   <div class="search">
     <svg class="search-ico" viewBox="0 0 24 24" width="18" height="18"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2" fill="none"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
     <input id="search" type="search" placeholder="Search names, folders, tags…" autocomplete="off" spellcheck="false">
+    <button id="filterBtn" class="filter-btn" title="Filter by length, format, resolution and more" aria-expanded="false" aria-controls="filters">
+      <svg viewBox="0 0 24 24" width="15" height="15"><path d="M3 6h18M7 12h10M10 18h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      Filters<span id="filterCount" class="fcount" hidden></span>
+    </button>
     <button id="helpBtn" class="help-btn" title="Search syntax">?</button>
     <div id="help" class="help" hidden>
       <div><code>beach</code> name, folder or tag contains “beach”</div>
       <div><code>#cats</code> or <code>tag:cats</code> has tag “cats”</div>
       <div><code>-word</code>, <code>-#tag</code> exclude</div>
       <div><code>folder:holiday/2019</code> inside a folder</div>
-      <div><code>dur&gt;10m</code>, <code>dur&lt;30s</code> duration</div>
+      <div><code>dur&gt;10m</code>, <code>dur:5m-20m</code>, <code>size&gt;1g</code> length, file size</div>
+      <div><code>format:mp4,mkv</code> <code>codec:h264</code> <code>audio:none</code> (comma = or)</div>
+      <div><code>res&gt;=1080p</code> <code>ratio:16:9</code> <code>shape:portrait</code></div>
+      <div><code>added:7d</code> <code>date:2024</code> <code>date&gt;2024-06-15</code></div>
       <div><code>is:untagged</code> <code>is:new</code> <code>is:watched</code> <code>is:broken</code></div>
       <div><code>"two words"</code> exact phrase</div>
       <div class="keys">Keys: <kbd>/</kbd> search · <kbd>r</kbd> random · in player <kbd>←</kbd><kbd>→</kbd> seek, <kbd>n</kbd>/<kbd>p</kbd> next/prev, <kbd>t</kbd> tag, <kbd>f</kbd> fullscreen, <kbd>Esc</kbd> close</div>
@@ -38,7 +45,9 @@
       <option value="folder">Folder</option>
       <option value="duration">Longest</option>
       <option value="duration_asc">Shortest</option>
-      <option value="size">Largest</option>
+      <option value="size">Largest file</option>
+      <option value="size_asc">Smallest file</option>
+      <option value="res">Highest resolution</option>
       <option value="views">Most watched</option>
       <option value="recent">Recently watched</option>
       <option value="random">Shuffle</option>
@@ -97,6 +106,13 @@
   </aside>
   <div id="backdrop" hidden></div>
   <main>
+    <section id="filters" class="filters" aria-label="Filters" hidden>
+      <div id="filterGroups" class="filter-groups"></div>
+      <div class="filter-foot">
+        <button id="filterClear" class="btn">Clear filters</button>
+        <button id="filterClose" class="btn accent">Show videos</button>
+      </div>
+    </section>
     <div id="statusLine" class="status-line"></div>
     <div id="grid" class="grid"></div>
     <div id="sentinel"></div>
