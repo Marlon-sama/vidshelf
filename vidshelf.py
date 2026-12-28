@@ -13,7 +13,6 @@ creates (database, thumbnails) lives in the --data folder.
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import hmac
 import json
@@ -21,6 +20,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import shlex
 import shutil
 import sqlite3
@@ -32,7 +32,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -68,8 +68,8 @@ class Config:
     roots: list = []
     data: str = ""
     db_path: str = ""
-    password: str = ""
-    user: str = ""
+    no_login: bool = False
+    managed_login: bool = False   # credentials come from flags/env, not the web UI
     workers: int = 2
     rescan_minutes: float = 30
     sprites: bool = True
@@ -123,6 +123,10 @@ CREATE INDEX IF NOT EXISTS idx_vt_tag ON video_tags(tag_id);
 CREATE TABLE IF NOT EXISTS settings(
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash TEXT PRIMARY KEY,
+  expires REAL NOT NULL
 );
 """
 
@@ -181,6 +185,96 @@ def thumb_path(vid: int) -> str:
 
 def sprite_path(vid: int) -> str:
     return os.path.join(CFG.data, "sprites", str(vid // 1000), f"{vid}.jpg")
+
+
+# --------------------------------------------------------------------------
+# Login: one account, scrypt-hashed password, sessions stored server-side
+# --------------------------------------------------------------------------
+
+SESSION_COOKIE = "vidshelf_session"
+SESSION_DAYS = 30
+MIN_PASSWORD = 8
+_SCRYPT_LOCK = threading.Lock()   # one hash at a time: 16 MB each, so a flood can't eat the RAM
+
+
+def _scrypt(password: str, salt: bytes) -> bytes:
+    with _SCRYPT_LOCK:
+        return hashlib.scrypt(password.encode("utf-8", "surrogatepass"), salt=salt, n=2 ** 14, r=8, p=1)
+
+
+def get_login(con):
+    row = con.execute("SELECT value FROM settings WHERE key='login'").fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def login_record(user: str, password: str) -> str:
+    salt = secrets.token_bytes(16)
+    return json.dumps({"user": user, "salt": salt.hex(), "hash": _scrypt(password, salt).hex()})
+
+
+def check_login(login, user: str, password: str) -> bool:
+    ok = hmac.compare_digest(_scrypt(password, bytes.fromhex(login["salt"])).hex(), login["hash"])
+    same = hmac.compare_digest(user.strip().casefold().encode("utf-8", "surrogatepass"),
+                               login["user"].casefold().encode("utf-8", "surrogatepass"))
+    return ok and same
+
+
+def replace_login(con, user: str, password: str):
+    """Store new credentials and sign out every device."""
+    rec = login_record(user, password)
+    with con:
+        con.execute("INSERT INTO settings(key, value) VALUES('login', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (rec,))
+        con.execute("DELETE FROM sessions")
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def new_session(con) -> str:
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with con:
+        con.execute("DELETE FROM sessions WHERE expires < ?", (now,))
+        con.execute("INSERT INTO sessions(token_hash, expires) VALUES(?,?)",
+                    (_token_hash(token), now + SESSION_DAYS * 86400))
+    return token
+
+
+def session_valid(con, token) -> bool:
+    if not token:
+        return False
+    return con.execute("SELECT 1 FROM sessions WHERE token_hash=? AND expires > ?",
+                       (_token_hash(token), time.time())).fetchone() is not None
+
+
+class Throttle:
+    """Blocks an address after too many wrong passwords."""
+    LIMIT, WINDOW = 8, 300
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fails = {}
+
+    def take(self, ip) -> int:
+        """Count an attempt. Returns 0 if allowed, else seconds to wait."""
+        now = time.time()
+        with self.lock:
+            if len(self.fails) > 5000:
+                self.fails = {k: v for k, v in self.fails.items() if v[-1] > now - self.WINDOW}
+            recent = [t for t in self.fails.get(ip, []) if t > now - self.WINDOW]
+            if len(recent) >= self.LIMIT:
+                return int(recent[0] + self.WINDOW - now) + 1
+            self.fails[ip] = recent + [now]
+            return 0
+
+    def clear(self, ip):
+        with self.lock:
+            self.fails.pop(ip, None)
+
+
+THROTTLE = Throttle()
 
 
 # --------------------------------------------------------------------------
@@ -651,20 +745,22 @@ class Handler(BaseHTTPRequestHandler):
         self.head = False
         self.dispatch("DELETE")
 
+    def cookie(self, name):
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return None
+
+    def session_header(self, token: str) -> dict:
+        """Set-Cookie header for a new session, or to clear it when token is empty."""
+        c = f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_DAYS * 86400 if token else 0}"
+        if self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower() == "https":
+            c += "; Secure"
+        return {"Set-Cookie": c}
+
     def authorized(self) -> bool:
-        if not CFG.password:
-            return True
-        h = self.headers.get("Authorization", "")
-        if not h.startswith("Basic "):
-            return False
-        try:
-            user, _, pw = base64.b64decode(h[6:]).decode("utf-8").partition(":")
-        except Exception:
-            return False
-        ok = hmac.compare_digest(pw.encode(), CFG.password.encode())
-        if CFG.user:
-            ok = hmac.compare_digest(user.encode(), CFG.user.encode()) and ok
-        return ok
+        return CFG.no_login or session_valid(self.db(), self.cookie(SESSION_COOKIE))
 
     def dispatch(self, method):
         n = int(self.headers.get("Content-Length") or 0)
@@ -675,17 +771,11 @@ class Handler(BaseHTTPRequestHandler):
         parts = urllib.parse.urlsplit(self.path)
         self.query = urllib.parse.parse_qs(parts.query)
         path = urllib.parse.unquote(parts.path)
-        if not self.authorized():
-            body = b"Authentication required"
-            self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="VidShelf", charset="UTF-8"')
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if not self.head:
-                self.wfile.write(body)
-            return
         self.con = None
         try:
+            if (method, path) not in PUBLIC and not self.authorized():
+                self.send_json({"error": "login required"}, 401)
+                return
             for m, rx, fn in ROUTES:
                 if m != method:
                     continue
@@ -739,8 +829,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.head:
             self.wfile.write(body)
 
-    def send_json(self, obj, status=200):
-        self.send_bytes(json.dumps(obj, separators=(",", ":")).encode(), "application/json", status, "no-store")
+    def send_json(self, obj, status=200, extra=None):
+        self.send_bytes(json.dumps(obj, separators=(",", ":")).encode(), "application/json", status, "no-store", extra)
 
     def send_file(self, path, ctype, cache="no-cache", disposition=None):
         try:
@@ -799,7 +889,116 @@ class Handler(BaseHTTPRequestHandler):
 
 @route("GET", r"/")
 def r_index(h):
-    h.send_file(os.path.join(STATIC_DIR, "index.html"), STATIC_MIME[".html"])
+    # Same URL either way, so bookmarked searches (in the #hash) survive the login.
+    page = "index.html" if h.authorized() else "login.html"
+    h.send_file(os.path.join(STATIC_DIR, page), STATIC_MIME[".html"], "no-store")
+
+
+# -- login ----------------------------------------------------------------
+
+# Everything else needs a valid session.
+PUBLIC = {
+    ("GET", "/"), ("GET", "/static/style.css"), ("GET", "/static/login.js"),
+    ("GET", "/api/auth"), ("POST", "/api/login"), ("POST", "/api/setup"),
+}
+
+
+def _credentials(h):
+    # Requiring JSON means other websites can't submit these forms for you (CSRF).
+    if h.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+        raise ApiError(415, "expected application/json")
+    return h.json_body()
+
+
+def _new_user_password(user, password):
+    user = str(user or "").strip()
+    password = str(password or "")
+    if not user or len(user) > 64:
+        raise ApiError(400, "Please enter a username")
+    if len(password) < MIN_PASSWORD:
+        raise ApiError(400, f"The password needs at least {MIN_PASSWORD} characters")
+    if len(password) > 1024:
+        raise ApiError(400, "That password is too long")
+    return user, password
+
+
+def _throttled_check(h, login, user, password) -> bool:
+    ip = h.client_address[0]
+    wait = THROTTLE.take(ip)
+    if wait:
+        raise ApiError(429, f"Too many wrong attempts. Try again in {(wait + 59) // 60} min.")
+    ok = check_login(login, str(user or "")[:256], str(password or "")[:1024])
+    if ok:
+        THROTTLE.clear(ip)
+    else:
+        log.warning("failed login attempt from %s", ip)
+    return ok
+
+
+@route("GET", r"/api/auth")
+def r_auth(h):
+    login = get_login(h.db())
+    ok = h.authorized()
+    h.send_json({
+        "authenticated": ok, "login_enabled": not CFG.no_login,
+        "setup": login is None and not CFG.no_login, "min_password": MIN_PASSWORD,
+        "user": login["user"] if ok and login and not CFG.no_login else None,
+        "managed": CFG.managed_login if ok else None,
+    })
+
+
+_SETUP_LOCK = threading.Lock()
+
+
+@route("POST", r"/api/setup")
+def r_setup(h):
+    """Create the account. Only possible while there is none."""
+    body = _credentials(h)
+    user, password = _new_user_password(body.get("user"), body.get("password"))
+    con = h.db()
+    with _SETUP_LOCK:
+        if CFG.no_login or get_login(con):
+            raise ApiError(409, "An account already exists. Reload the page to log in.")
+        replace_login(con, user, password)
+    log.info("account created for '%s'", user)
+    h.send_json({"ok": True}, extra=h.session_header(new_session(con)))
+
+
+@route("POST", r"/api/login")
+def r_login(h):
+    body = _credentials(h)
+    con = h.db()
+    login = get_login(con)
+    if not login:
+        raise ApiError(409, "No account yet. Reload the page to create one.")
+    if not _throttled_check(h, login, body.get("user"), body.get("password")):
+        raise ApiError(403, "Wrong username or password")
+    h.send_json({"ok": True}, extra=h.session_header(new_session(con)))
+
+
+@route("POST", r"/api/logout")
+def r_logout(h):
+    con = h.db()
+    with con:
+        con.execute("DELETE FROM sessions WHERE token_hash=?", (_token_hash(h.cookie(SESSION_COOKIE) or ""),))
+    h.send_json({"ok": True}, extra=h.session_header(""))
+
+
+@route("POST", r"/api/account")
+def r_account(h):
+    """Change username and/or password. Signs out all other devices."""
+    body = _credentials(h)
+    con = h.db()
+    login = get_login(con)
+    if CFG.no_login or not login:
+        raise ApiError(409, "Login is turned off")
+    if CFG.managed_login:
+        raise ApiError(409, "The login is set in the server configuration (VIDSHELF_PASSWORD)")
+    if not _throttled_check(h, login, login["user"], body.get("current")):
+        raise ApiError(403, "The current password is wrong")
+    user, password = _new_user_password(body.get("user"), body.get("password") or body.get("current"))
+    replace_login(con, user, password)
+    h.send_json({"ok": True, "user": user}, extra=h.session_header(new_session(con)))
 
 
 @route("GET", r"/static/([A-Za-z0-9_.\-]+)")
@@ -812,12 +1011,12 @@ def r_static(h, name):
 
 @route("GET", r"/thumbs/(\d+)\.jpg")
 def r_thumb(h, vid):
-    h.send_file(thumb_path(int(vid)), "image/jpeg", "public, max-age=31536000, immutable")
+    h.send_file(thumb_path(int(vid)), "image/jpeg", "private, max-age=31536000, immutable")
 
 
 @route("GET", r"/sprites/(\d+)\.jpg")
 def r_sprite(h, vid):
-    h.send_file(sprite_path(int(vid)), "image/jpeg", "public, max-age=31536000, immutable")
+    h.send_file(sprite_path(int(vid)), "image/jpeg", "private, max-age=31536000, immutable")
 
 
 # -- media ----------------------------------------------------------------
@@ -1166,8 +1365,13 @@ def main(argv=None):
     p.add_argument("--host", default=env("VIDSHELF_HOST", "0.0.0.0"))
     p.add_argument("--port", "-p", type=int, default=int(env("VIDSHELF_PORT", "8642")))
     p.add_argument("--password", default=env("VIDSHELF_PASSWORD", ""),
-                   help="Require this password (HTTP basic auth). Env: VIDSHELF_PASSWORD")
-    p.add_argument("--user", default=env("VIDSHELF_USER", ""), help="Also require this user name")
+                   help="Set the login password here instead of in the browser. Env: VIDSHELF_PASSWORD")
+    p.add_argument("--user", default=env("VIDSHELF_USER", ""),
+                   help="Username that goes with --password (default admin). Env: VIDSHELF_USER")
+    p.add_argument("--no-login", action="store_true", default=env("VIDSHELF_NO_LOGIN") == "1",
+                   help="Turn the login off, e.g. when a reverse proxy handles it. Env: VIDSHELF_NO_LOGIN=1")
+    p.add_argument("--reset-login", action="store_true",
+                   help="Forget the stored username and password, sign out all devices, then exit")
     p.add_argument("--workers", type=int, default=int(env("VIDSHELF_WORKERS", "2")),
                    help="Parallel thumbnail jobs (default 2)")
     p.add_argument("--rescan-minutes", type=float, default=float(env("VIDSHELF_RESCAN_MINUTES", "30")),
@@ -1187,6 +1391,23 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
 
+    CFG.data = os.path.abspath(os.path.expanduser(a.data))
+    CFG.db_path = os.path.join(CFG.data, "vidshelf.db")
+    if a.reset_login:
+        if not os.path.isfile(CFG.db_path):
+            p.error(f"no VidShelf database in {CFG.data} (check --data)")
+        init_db()
+        con = connect()
+        with con:
+            con.execute("DELETE FROM settings WHERE key='login'")
+            con.execute("DELETE FROM sessions")
+        con.close()
+        if a.password:
+            print("Login reset. VIDSHELF_PASSWORD is set, so restart VidShelf to apply it.")
+        else:
+            print("Login reset. Open VidShelf in your browser now to create a new account.")
+        return 0
+
     media = a.media or [x for x in (env("VIDSHELF_MEDIA") or "").split(":") if x]
     if not media:
         p.error("give at least one --media folder (or set VIDSHELF_MEDIA)")
@@ -1201,9 +1422,7 @@ def main(argv=None):
             p.error(f"'{tool}' not found - install ffmpeg (e.g. apt install ffmpeg)")
 
     CFG.roots = roots
-    CFG.data = os.path.abspath(os.path.expanduser(a.data))
-    CFG.db_path = os.path.join(CFG.data, "vidshelf.db")
-    CFG.password, CFG.user = a.password, a.user
+    CFG.no_login, CFG.managed_login = a.no_login, bool(a.password)
     CFG.workers, CFG.rescan_minutes = a.workers, a.rescan_minutes
     CFG.sprites, CFG.follow_symlinks = not a.no_sprites, a.follow_symlinks
     CFG.ffmpeg, CFG.ffprobe = a.ffmpeg, a.ffprobe
@@ -1211,13 +1430,23 @@ def main(argv=None):
 
     os.makedirs(CFG.data, exist_ok=True)
     init_db()
+    con = connect()
+    login = get_login(con)
+    if a.password:
+        user = a.user.strip() or "admin"
+        if not login or not check_login(login, user, a.password):
+            replace_login(con, user, a.password)
+        log.info("login user is '%s' (password from the configuration)", user)
+    elif not login and not CFG.no_login:
+        log.warning("no account yet: open VidShelf in your browser and create one before anyone else does")
+    con.close()
     LIB.start()
 
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True
     log.info("VidShelf %s serving %s on http://%s:%d/%s", __version__, ", ".join(roots),
              a.host if a.host not in ("0.0.0.0", "::") else "localhost", a.port,
-             "  (password protected)" if CFG.password else "")
+             "  (login is OFF)" if CFG.no_login else "")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

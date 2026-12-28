@@ -5,6 +5,7 @@ A small self-hosted web app for a folder full of random videos. Point it at one 
 - a **thumbnail grid** with hover-scrub previews (move the mouse across a thumbnail to skim through the video)
 - **in-browser playback**. MP4/WebM/MKV/MOV play directly. AVI, WMV, FLV, MPEG-2, XviD, AC3/DTS audio and other formats are **converted live** with ffmpeg
 - **folders**: the *Folders* tab in the sidebar lists every folder it found, as a tree with video counts. Untick a folder to hide its videos (and its subfolders) from the grid, search, tags and *Surprise me*; click a folder name to browse only that folder
+- **login page** with your own username and password
 - **tags**: add them in the player or tag many videos at once, then filter, rename, merge or delete them in the sidebar
 - **search** across file names, folders and tags, with a few operators (see below)
 - **Surprise me**: plays a random video from whatever you're currently filtering
@@ -67,8 +68,10 @@ The first scan starts right away. Videos appear immediately, and thumbnails fill
 | `--data DIR` | `VIDSHELF_DATA` | `./vidshelf-data` | Database + thumbnails |
 | `--port` | `VIDSHELF_PORT` | `8642` | |
 | `--host` | `VIDSHELF_HOST` | `0.0.0.0` | Use `127.0.0.1` behind a reverse proxy |
-| `--password` | `VIDSHELF_PASSWORD` | none | Require a password (browser login prompt, any user name) |
-| `--user` | `VIDSHELF_USER` | none | Also require this user name |
+| `--password` | `VIDSHELF_PASSWORD` | none | Set the login password here instead of in the browser |
+| `--user` | `VIDSHELF_USER` | `admin` | Username that goes with `--password` |
+| `--no-login` | `VIDSHELF_NO_LOGIN=1` | off | Turn the login off, for example when your reverse proxy handles it |
+| `--reset-login` | | | Forget the stored login, then exit |
 | `--workers` | `VIDSHELF_WORKERS` | `2` | Parallel thumbnail jobs |
 | `--rescan-minutes` | `VIDSHELF_RESCAN_MINUTES` | `30` | `0` = only at startup and when you click rescan |
 | `--no-sprites` | `VIDSHELF_NO_SPRITES=1` | off | Skip hover previews (faster first scan) |
@@ -76,6 +79,19 @@ The first scan starts right away. Videos appear immediately, and thumbnails fill
 | `--preset` / `--crf` | `VIDSHELF_PRESET` / `VIDSHELF_CRF` | `veryfast` / `23` | x264 settings for live conversion |
 | `--max-dim` | `VIDSHELF_MAX_DIM` | `1920` | Downscale converted video to this long side |
 | `-v` | | | Verbose logging |
+
+## Login
+
+The first time you open VidShelf, it asks you to create a username and password. **Do this right after starting it**: until then, whoever opens the page first can create the account. There is one account; each device stays logged in for 30 days.
+
+Change the username or password, or log out, with the person icon at the top right. Changing the login signs out all other devices. After 8 wrong passwords, that address has to wait up to 5 minutes. (Behind a reverse proxy, all visitors count as one address.)
+
+**Forgot the password?** Reset it on the server, then open the page and create a new account. Your tags stay:
+```sh
+docker compose exec vidshelf python3 /app/vidshelf.py --reset-login
+```
+
+If you set `VIDSHELF_PASSWORD`, there is no setup page: you log in with that password and the username from `VIDSHELF_USER` (default `admin`).
 
 ## Search syntax
 
@@ -103,6 +119,6 @@ Tags are lowercase; spaces become `-`; commas separate several tags.
 - **Safari/iPhone** need byte-range support for video, so live conversion doesn't play there. Direct-playable files work fine.
 - **Hidden folders** are stored on the server, so they apply on every device. Hidden videos are not deleted or forgotten: tick the folder again, or click *Show all*, and they're back with their tags. The status line shows how many videos are hidden.
 - **Missing files.** Deleted or unmounted files are hidden, not forgotten: if they come back, their tags come back too.
-- **Behind a reverse proxy** (nginx, Caddy, Traefik): proxy everything to port 8642, and turn off response buffering for `/stream/` (nginx: `proxy_buffering off;`). Keep `--password` or use your proxy's auth if it's reachable from the internet.
+- **Behind a reverse proxy** (nginx, Caddy, Traefik): proxy everything to port 8642, and turn off response buffering for `/stream/` (nginx: `proxy_buffering off;`). Use HTTPS if it's reachable from the internet, and pass `X-Forwarded-Proto` so the login cookie is marked secure (Caddy and Traefik do this by default; nginx: `proxy_set_header X-Forwarded-Proto $scheme;`).
 - **Backup:** the only thing worth backing up is `vidshelf.db` in the data folder. Thumbnails can always be regenerated.
 - **Start fresh:** stop the app and delete the data folder.

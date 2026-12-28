@@ -15,7 +15,9 @@ services:
       # Database + thumbnails live here.
       - ./vidshelf-data:/data
     environment:
-      # Uncomment to require a password (browser login prompt).
+      # You create your login in the browser on the first visit.
+      # To set it here instead, uncomment both:
+      # VIDSHELF_USER: "admin"
       # VIDSHELF_PASSWORD: "change-me"
       VIDSHELF_RESCAN_MINUTES: "30"
       VIDSHELF_WORKERS: "2"

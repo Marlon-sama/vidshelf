@@ -35,6 +35,7 @@ async function api(path, opts = {}) {
   const r = await fetch(path, init);
   let data = null;
   try { data = await r.json(); } catch (_) { /* empty */ }
+  if (r.status === 401) { location.reload(); return new Promise(() => {}); }  // session ended: show login page
   if (!r.ok) throw new Error((data && data.error) || r.statusText);
   return data;
 }
@@ -602,12 +603,47 @@ async function playRandom() {
 }
 $("#shuffleBtn").onclick = playRandom;
 
+// ---------- account ----------
+const acct = { btn: $("#accountBtn"), menu: $("#accountMenu"), dlg: $("#accountDialog"), form: $("#accountForm"), err: $("#accountErr") };
+let auth = null;
+api("/api/auth").then((a) => {
+  auth = a;
+  if (!a.login_enabled) return;
+  acct.btn.hidden = false;
+  $("#accountName").textContent = a.user;
+  $("#changeLogin").hidden = a.managed;
+}).catch(() => {});
+acct.btn.onclick = () => { acct.menu.hidden = !acct.menu.hidden; };
+document.addEventListener("click", (e) => { if (!e.target.closest(".account")) acct.menu.hidden = true; });
+$("#logoutBtn").onclick = async () => {
+  try { await api("/api/logout", { method: "POST" }); location.reload(); } catch (e) { toast(e.message); }
+};
+$("#changeLogin").onclick = () => {
+  acct.menu.hidden = true; acct.form.reset(); acct.err.hidden = true;
+  acct.form.user.value = auth.user;
+  acct.dlg.showModal();
+};
+$("#accountCancel").onclick = () => acct.dlg.close();
+acct.form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = acct.form;
+  const fail = (m) => { acct.err.textContent = m; acct.err.hidden = false; };
+  if (f.password.value !== f.repeat.value) return fail("The new passwords don't match");
+  try {
+    const r = await api("/api/account", { method: "POST", body: { current: f.current.value, user: f.user.value, password: f.password.value } });
+    auth.user = r.user; $("#accountName").textContent = r.user;
+    f.reset(); acct.dlg.close(); toast("Login updated. Other devices were logged out.");
+  } catch (err) { fail(err.message); }
+});
+
 // ---------- keyboard ----------
 document.addEventListener("keydown", (e) => {
+  if (acct.dlg.open) return;
   const tag = (e.target.tagName || "").toLowerCase();
   const typing = tag === "input" || tag === "textarea" || tag === "select";
   if (e.key === "Escape") {
     if (typing) { e.target.blur(); return; }
+    if (!acct.menu.hidden) { acct.menu.hidden = true; return; }
     if (!$("#help").hidden) { $("#help").hidden = true; return; }
     if (state.cur) { closePlayer(); return; }
     if (state.selecting) { setSelecting(false); return; }

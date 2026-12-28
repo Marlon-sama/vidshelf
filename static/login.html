@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VidShelf login</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ff7a45'/%3E%3Cpath d='M12 9l12 7-12 7z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login-page">
+<main class="login-card">
+  <div class="brand"><span class="logo">▶</span>VidShelf</div>
+  <form id="form" hidden>
+    <h1 id="title">Log in</h1>
+    <p id="intro" class="login-intro" hidden>Choose the username and password you want to use for VidShelf.</p>
+    <label>Username<input name="user" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <label id="repeatRow" hidden>Repeat password<input name="repeat" type="password" autocomplete="new-password"></label>
+    <p id="err" class="login-err" role="alert" hidden></p>
+    <button id="submit" class="btn accent">Log in</button>
+  </form>
+  <noscript>VidShelf needs JavaScript.</noscript>
+</main>
+<script src="/static/login.js"></script>
+</body>
+</html>
