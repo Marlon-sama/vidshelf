@@ -140,6 +140,8 @@ The **Filters** button in the search box writes these for you. Commas mean "any 
 
 **Selecting:** drag a box across the grid with the mouse, or use **Select** and Shift-click. Ctrl/⌘ while dragging adds to the selection. `Delete` deletes the selected videos, `F2` renames a single one, `Esc` clears the selection.
 
+**Folders** can be renamed in the *Folders* tab (right-click, or ⋯). Videos keep their tags, and hidden folders stay hidden. Names of mounted folders come from `docker-compose.yml`.
+
 **Renaming** keeps the file extension and the tags, and never overwrites another file. **Deleting** asks first, then removes the file from the disk for good: there is no trash folder.
 
 **Tagging many at once:** click **Select** (or Ctrl/⌘-click a thumbnail), Shift-click to select a range, type tags in the bar at the bottom and click **Add tag**.

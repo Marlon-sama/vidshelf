@@ -136,6 +136,11 @@ main { flex: 1; min-width: 0; padding: 14px 18px 80px; }
 .frow .fname { flex: 1; min-width: 0; border: 0; background: none; padding: 3px 0; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .frow .fname:hover { color: var(--accent); }
 .frow .count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.frow .fmore { display: none; width: 22px; height: 20px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--muted); line-height: 1; cursor: pointer; }
+.frow .fmore:hover { background: var(--line); color: var(--text); }
+.frow:hover .fmore, .frow:focus-within .fmore { display: block; }
+.frow:hover .count, .frow:focus-within .count { display: none; }
+@media (pointer: coarse) { .frow .fmore { display: block; width: 32px; height: 30px; } .frow .count { display: inline !important; } }
 .frow.off .fname, .frow.off .count { color: var(--muted); opacity: .7; text-decoration: line-through; }
 .frow.root .fname { font-weight: 600; }
 .frow.current .fname { color: var(--accent-text); }

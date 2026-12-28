@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.11.0"
+__version__ = "1.12.0"
 log = logging.getLogger("vidshelf")
 
 VIDEO_EXTS = {
@@ -69,6 +69,7 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 class Config:
     roots: list = []
     mount_parents: dict = {}
+    mounts: list = []
     data: str = ""
     db_path: str = ""
     no_login: bool = False
@@ -179,8 +180,9 @@ def hidden_clause():
     paths = hidden_folders()
     if not paths:
         return "", []
-    return (" AND ".join(["v.path NOT LIKE ? ESCAPE '\\'"] * len(paths)),
-            [like_escape(p.rstrip(os.sep)) + os.sep + "%" for p in paths])
+    # not LIKE: that would ignore case and mix up "Clips" and "clips"
+    pre = [p.rstrip(os.sep) + os.sep for p in paths]
+    return " AND ".join(["substr(v.path, 1, ?) <> ?"] * len(pre)), [x for p in pre for x in (len(p), p)]
 
 
 def thumb_path(vid: int) -> str:
@@ -423,6 +425,7 @@ class Library:
         # Held while a file and its database entry change together, and while a
         # scan writes its results, so neither sees the other half done.
         self.files_lock = threading.Lock()
+        self.touched_dirs = {}   # the same for renamed folders
         self.touched = {}   # paths renamed or deleted in the web page -> when
 
     def touch(self, *paths):
@@ -514,7 +517,8 @@ class Library:
         started = time.time()
 
         def stale(p):
-            return self.touched.get(p, 0) >= started
+            return self.touched.get(p, 0) >= started or any(
+                t >= started and p.startswith(d) for d, t in self.touched_dirs.items())
         found = self.walk()
         con = connect()
         try:
@@ -1364,18 +1368,22 @@ def r_sprite(h, vid):
 
 # -- media ----------------------------------------------------------------
 
+def read_mounts() -> list:
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+            return [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), line.split()[4]) for line in f]
+    except (OSError, IndexError):   # not Linux
+        return []
+
+
 def find_mount_parents():
     """In a container: media roots that only hold mounted folders, with those mounts.
 
     /media itself then belongs to the container, so it isn't shown as a folder,
     and nothing may be uploaded to it: that would be lost with the container.
     """
+    mounts = CFG.mounts = read_mounts()
     if os.environ.get("VIDSHELF_CONTAINER") != "1":
-        return {}
-    try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
-            mounts = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), line.split()[4]) for line in f]
-    except (OSError, IndexError):
         return {}
     out = {}
     for root in CFG.roots:
@@ -1556,6 +1564,8 @@ def _disk_error(e: OSError) -> ApiError:
         return ApiError(507, "The disk on the server is full")
     if e.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
         return ApiError(403, "VidShelf isn't allowed to write to that folder")
+    if e.errno == errno.EBUSY:
+        return ApiError(409, "Another folder is mounted there, so it can't be renamed")
     if e.errno == errno.ENAMETOOLONG:
         return ApiError(400, "That name is too long")
     return ApiError(500, f"Could not write the file: {e.strerror or e}")
@@ -1849,6 +1859,59 @@ def r_rename_file(h):
     h.send_json({"name": name, "rel": rel})
 
 
+@route("POST", r"/api/folders/rename")
+def r_rename_folder(h):
+    """Body: {path, name}. Everything inside keeps its tags, and hidden folders stay hidden."""
+    body = _credentials(h)
+    old, root = _upload_target(body.get("path"))
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise ApiError(400, "Please enter a name")
+    if _clean_name(name) != name:
+        raise ApiError(400, "The name can't contain / or \\ or start with a dot")
+    if name in SKIP_DIRS:
+        raise ApiError(400, "VidShelf ignores folders with that name")
+    if len(name.encode()) > 240:
+        raise ApiError(400, "That name is too long")
+    mounts = read_mounts()
+    if old in CFG.roots or old in mounts:
+        raise ApiError(409, "This folder's name comes from the server configuration (docker-compose.yml)")
+    if any(m.startswith(old + os.sep) for m in mounts):
+        # Linux would allow it, but Docker brings the old name back at the next start
+        raise ApiError(409, "Another folder is mounted inside this one, so it can't be renamed here")
+    new = os.path.join(os.path.dirname(old), name)
+    a, b = old + os.sep, new + os.sep
+    con = h.db()
+    if new != old:
+        with UPLOADS_LOCK:
+            if any(not u.done and (u.folder + os.sep).startswith(a) for u in UPLOADS.values()):
+                raise ApiError(409, "An upload into this folder is still running")
+        with LIB.files_lock:
+            try:
+                same = name.lower() == os.path.basename(old).lower() and os.path.lexists(new) and os.path.samefile(old, new)
+                if os.path.lexists(new) and not same:
+                    raise ApiError(409, "There's already a folder or file with that name")
+                os.rename(old, new)
+            except OSError as e:
+                raise _disk_error(e)
+            ra, rb = os.path.relpath(old, root) + os.sep, os.path.relpath(new, root) + os.sep
+            hidden = [b + x[len(a):] if x.startswith(a) else new if x == old else x for x in hidden_folders()]
+            with con:
+                # entries of files that disappeared from a former folder of that name
+                con.execute("DELETE FROM videos WHERE path IN (SELECT ? || substr(path, ?) FROM videos "
+                            "WHERE substr(path, 1, ?) = ?)", (b, len(a) + 1, len(a), a))
+                con.execute("UPDATE videos SET path = ? || substr(path, ?), rel = ? || substr(rel, ?) "
+                            "WHERE substr(path, 1, ?) = ?", (b, len(a) + 1, rb, len(ra) + 1, len(a), a))
+                con.execute("UPDATE settings SET value=? WHERE key='hidden_folders'", (json.dumps(sorted(hidden)),))
+            set_hidden_cache(hidden)
+            now = time.time()
+            LIB.touched_dirs = {**{d: t for d, t in LIB.touched_dirs.items() if t > now - 86400}, a: now, b: now}
+        log.info("renamed folder %s -> %s", old, new)
+        if LIB.scanning:
+            LIB.scan_again = True   # it may have missed files in here
+    h.send_json({"path": new, "rel": os.path.relpath(new, root), "old_rel": os.path.relpath(old, root)})
+
+
 @route("POST", r"/api/files/delete")
 def r_delete_files(h):
     """Body: {items: [{id, rel}]}. Deletes the files for good and forgets their tags."""
@@ -2133,6 +2196,7 @@ def r_folders(h):
             "depth": (rel.count(os.sep) + 1 if rel else 0) - (1 if skip_root else 0),
             "count": counts[p], "direct": direct.get(p, 0),
             "hidden": p in hidden, "parent_hidden": under_hidden,
+            "fixed": p in CFG.roots or p in CFG.mounts,   # named in the configuration
         })
     h.send_json({"folders": out, "roots": CFG.roots, "hidden": sorted(hidden)})
 

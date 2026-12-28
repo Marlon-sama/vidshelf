@@ -362,7 +362,7 @@ function renderFolders() {
       <button class="caret ${hasKids.has(x.path) ? "" : "leaf"} ${open ? "open" : ""}" title="Expand / collapse">▶</button>
       <input type="checkbox" ${on ? "checked" : ""} ${x.parent_hidden ? 'disabled title="A parent folder is hidden"' : 'title="Show / hide this folder"'}>
       <button class="fname" title="${esc(x.rel || x.path)}">${esc(x.name)}</button>
-      <span class="count">${x.count.toLocaleString()}</span></li>`;
+      <span class="count">${x.count.toLocaleString()}</span><button class="fmore" title="More" aria-label="More for ${esc(x.name)}" aria-haspopup="menu">⋯</button></li>`;
   }).join("") : `<li class="side-hint">${fs.length ? "No folders match" : "No folders found yet"}</li>`;
   $("#foldersAll").hidden = !fs.some((x) => x.hidden);
 }
@@ -374,6 +374,10 @@ els.folderList.addEventListener("click", (e) => {
     state.expanded.has(key) ? state.expanded.delete(key) : state.expanded.add(key);
     store.set("expanded", [...state.expanded]);
     renderFolders();
+  } else if (e.target.classList.contains("fmore")) {
+    if (Date.now() < ctx.mute) return;
+    const r = e.target.getBoundingClientRect();
+    openMenu(r.left, r.bottom + 4, folderMenu(x));
   } else if (e.target.classList.contains("fname")) {
     const toks = tokens(state.q).filter((t) => !/^(folder|in):/i.test(t));
     if (x.rel && currentFolderTok() !== x.rel) toks.push("folder:" + quoteTok(x.rel));
@@ -382,6 +386,22 @@ els.folderList.addEventListener("click", (e) => {
     closeSidebarMobile();
   }
 });
+els.folderList.addEventListener("contextmenu", (e) => {
+  const li = e.target.closest(".frow"); if (!li || e.shiftKey) return;
+  e.preventDefault();
+  const x = state.folders.find((y) => y.path === li.dataset.path);
+  if (x) openMenu(e.clientX, e.clientY, folderMenu(x));
+});
+function folderMenu(x) {
+  const on = !x.hidden && !x.parent_hidden;
+  return [
+    x.rel && { label: "Show only this folder", run: () => { setQuery(tokens(state.q).filter((t) => !/^(folder|in):/i.test(t)).concat("folder:" + quoteTok(x.rel)).join(" ")); closeSidebarMobile(); } },
+    !x.parent_hidden && { label: on ? "Hide its videos" : "Show its videos", run: () => setFolderHidden({ path: x.path, hidden: on }) },
+    { label: "Upload here…", run: () => { closeSidebarMobile(); up.want = x.path; openUpload(); } },
+    "-",
+    { label: "Rename…", run: () => (x.fixed ? toast("This folder's name comes from docker-compose.yml. Change the part after /media/ there.", 7000) : askRenameFolder(x)) },
+  ].filter(Boolean);
+}
 els.folderList.addEventListener("change", async (e) => {
   if (e.target.type !== "checkbox") return;
   const li = e.target.closest(".frow");
@@ -1105,13 +1125,37 @@ const ren = { dlg: $("#renameDialog"), form: $("#renameForm"), err: $("#renameEr
 const del = { dlg: $("#deleteDialog"), go: $("#deleteGo"), list: [] };
 document.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => b.closest("dialog").close()));
 function askRename(v) {
-  ren.v = v; ren.err.hidden = true;
+  ren.v = v; ren.folder = null; ren.err.hidden = true; $("#renameTitle").textContent = "Rename";
   ren.form.name.value = baseName(v.name);
   $("#renameExt").textContent = v.name.slice(baseName(v.name).length);
   ren.dlg.showModal(); ren.form.name.select();
 }
+function askRenameFolder(x) {
+  ren.folder = x; ren.err.hidden = true; $("#renameTitle").textContent = "Rename folder";
+  ren.form.name.value = x.name; $("#renameExt").textContent = "";
+  ren.dlg.showModal(); ren.form.name.select();
+}
+async function renameFolder() {
+  const x = ren.folder, r = await api("/api/folders/rename", { method: "POST", body: { path: x.path, name: ren.form.name.value } });
+  ren.dlg.close();
+  // carry over what this browser remembers about the folder
+  const move = (p, a, b) => (p === a ? b : p.startsWith(a + "/") ? b + p.slice(a.length) : p);
+  state.expanded = new Set([...state.expanded].map((p) => move(p, x.path, r.path)));
+  store.set("expanded", [...state.expanded]);
+  store.set("uploadFolder", move(store.get("uploadFolder", ""), x.path, r.path));
+  await loadFolders();
+  const cur = currentFolderTok();
+  if (cur != null && move(cur, r.old_rel, r.rel) !== cur)
+    setQuery(tokens(state.q).map((t) => (/^(folder|in):/i.test(t) ? "folder:" + quoteTok(move(cur, r.old_rel, r.rel)) : t)).join(" "));
+  else reset();
+  toast("Folder renamed");
+}
 ren.form.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (ren.folder) {
+    try { await renameFolder(); } catch (err) { ren.err.textContent = err.message; ren.err.hidden = false; }
+    return;
+  }
   const { id, rel } = ren.v;
   try {
     const r = await api("/api/files/rename", { method: "POST", body: { id, rel, name: ren.form.name.value } });
@@ -1366,10 +1410,11 @@ async function loadUploadFolders() {
   let res;
   try { res = await api("/api/uploads/folders"); } catch (e) { return toast(e.message); }
   const rel = currentFolderTok();
-  const want = [up.ready && up.folder.value, rel && (res.folders.find((f) => f.rel === rel) || {}).path, store.get("uploadFolder", "")]
+  const want = [up.want, up.ready && up.folder.value, rel && (res.folders.find((f) => f.rel === rel) || {}).path, store.get("uploadFolder", "")]
     .find((p) => p && res.folders.some((f) => f.path === p));
   up.folder.innerHTML = res.folders.map((f) => `<option value="${esc(f.path)}">${esc(f.label)}${f.hidden ? " (hidden)" : ""}</option>`).join("");
   if (want) up.folder.value = want;
+  up.want = null;
   up.exts = res.extensions;
   up.files.accept = "video/*," + res.extensions.join(",");
   up.ready = res.folders.length > 0;
