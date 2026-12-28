@@ -136,45 +136,43 @@ try { var t = JSON.parse(localStorage.getItem("vidshelf.theme")); if (t) documen
 </div>
 <datalist id="tagOptions"></datalist>
 
-<div id="player" class="modal" hidden>
-  <div class="player">
+<div id="player" class="watch" tabindex="-1" hidden>
+  <div id="watchCol" class="watch-col">
+    <button id="pClose" class="link-btn watch-back" title="Back to the videos (Esc)"><svg viewBox="0 0 24 24" width="17" height="17"><path d="M15 5l-7 7 7 7" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</button>
     <div class="pv">
       <video id="video" controls playsinline preload="metadata"></video>
       <div id="tcBar" class="tc-bar" hidden>
         <span class="tc-badge" title="This file is converted live for your browser">Transcoding</span>
         <span id="tcTime">0:00</span>
-        <input type="range" id="tcSeek" min="0" step="1" value="0">
+        <input type="range" id="tcSeek" min="0" step="1" value="0" aria-label="Position">
         <span id="tcDur">0:00</span>
       </div>
     </div>
-    <div class="pi">
-      <div class="pi-head">
-        <h2 id="pTitle"></h2>
-        <button id="pClose" class="icon-btn" title="Close (Esc)">
-          <svg viewBox="0 0 24 24" width="22" height="22"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        </button>
-      </div>
+    <h1 id="pTitle"></h1>
+    <div class="watch-row">
       <a id="pFolder" class="pfolder" href="#" title="Show everything in this folder"></a>
-      <div id="pMeta" class="pmeta"></div>
-      <div class="ptags-label">Tags</div>
-      <div id="pTags" class="ptags"></div>
-      <form id="tagForm" class="tag-form">
-        <input id="tagInput" list="tagOptions" placeholder="Add tags… (comma separated, t)" autocomplete="off">
-        <button class="btn accent">Add</button>
-      </form>
       <div class="pactions">
-        <button id="pPrev" class="btn" title="Previous (p)">‹ Prev</button>
-        <button id="pNext" class="btn" title="Next (n)">Next ›</button>
-        <button id="pRandom" class="btn" title="Random (r)">Random</button>
-      </div>
-      <div class="pactions small">
-        <button id="pThumb" class="link-btn" title="Use the current frame as thumbnail">Use frame as thumbnail</button>
-        <button id="pMode" class="link-btn" title="Switch between direct playback and live transcoding"></button>
-        <a id="pDownload" class="link-btn" href="#">Download</a>
-        <button id="pRename" class="link-btn">Rename…</button>
-        <button id="pDelete" class="link-btn danger">Delete…</button>
+        <span class="pill-pair"><button id="pPrev" class="pill" title="Previous (p)"><svg viewBox="0 0 24 24" width="17" height="17"><path d="M18 6l-8 6 8 6zM6 6v12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Prev</button><button id="pNext" class="pill" title="Next (n)">Next<svg viewBox="0 0 24 24" width="17" height="17"><path d="M6 6l8 6-8 6zM18 6v12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button></span>
+        <button id="pRandom" class="pill" title="Random video (r)"><svg viewBox="0 0 24 24" width="17" height="17"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Random</button>
+        <a id="pDownload" class="pill" href="#"><svg viewBox="0 0 24 24" width="17" height="17"><path d="M12 4v12M7 11l5 5 5-5M4 20h16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Download</a>
+        <button id="pMore" class="pill round" title="More" aria-label="More actions" aria-haspopup="menu"><svg viewBox="0 0 24 24" width="17" height="17"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </div>
     </div>
+    <div class="watch-box">
+      <div id="pStats" class="watch-stats"></div>
+      <div class="watch-tags">
+        <div id="pTags" class="ptags"></div>
+        <form id="tagForm" class="tag-form">
+          <input id="tagInput" list="tagOptions" placeholder="Add tags, comma separated" title="Press t to jump here" autocomplete="off">
+          <button class="pill">Add</button>
+        </form>
+      </div>
+      <dl id="pMeta" class="pmeta"></dl>
+    </div>
+    <section id="upNextBox" hidden>
+      <h2>Up next</h2>
+      <div id="upNext" class="grid"></div>
+    </section>
   </div>
 </div>
 

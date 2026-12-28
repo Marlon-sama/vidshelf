@@ -148,7 +148,7 @@ Tags are lowercase; spaces become `-`; commas separate several tags.
 
 ## Notes
 
-- **Playback.** Files the browser can play are served directly, with full seeking. Other files are converted live to H.264/AAC, and seeking uses the orange bar under the video. If a file *looks* playable but shows a black picture or has no sound (for example HEVC on some browsers, or AC3 audio inside MP4), click **"Problems? Transcode"** in the player. Live conversion uses CPU; H.264 video in an odd container (AVI, TS, MKV with AC3) is only remuxed, which costs very little.
+- **Playback.** Files the browser can play are served directly, with full seeking. Other files are converted live to H.264/AAC, and seeking uses the orange bar under the video. If a file *looks* playable but shows a black picture or has no sound (for example HEVC on some browsers, or AC3 audio inside MP4), choose **Not playing right? Convert live** from the ⋯ menu below the video. Live conversion uses CPU; H.264 video in an odd container (AVI, TS, MKV with AC3) is only remuxed, which costs very little.
 - **Safari/iPhone** need byte-range support for video, so live conversion doesn't play there. Direct-playable files work fine.
 - **Hidden folders** are stored on the server, so they apply on every device. Hidden videos are not deleted or forgotten: tick the folder again, or click *Show all*, and they're back with their tags. The status line shows how many videos are hidden.
 - **Missing files.** Deleted or unmounted files are hidden, not forgotten: if they come back, their tags come back too.

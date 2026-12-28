@@ -10,7 +10,7 @@ const els = {
   untaggedBtn: $("#untaggedBtn"), untaggedCount: $("#untaggedCount"), sidebar: $("#sidebar"),
   player: $("#player"), video: $("#video"), tcBar: $("#tcBar"), tcSeek: $("#tcSeek"), tcTime: $("#tcTime"), tcDur: $("#tcDur"),
   pTitle: $("#pTitle"), pFolder: $("#pFolder"), pMeta: $("#pMeta"), pTags: $("#pTags"), tagForm: $("#tagForm"),
-  tagInput: $("#tagInput"), pMode: $("#pMode"), pDownload: $("#pDownload"),
+  tagInput: $("#tagInput"), pDownload: $("#pDownload"),
   folderList: $("#folderList"), folderFilter: $("#folderFilter"),
   bulkBar: $("#bulkBar"), bulkCount: $("#bulkCount"), bulkTag: $("#bulkTag"), toast: $("#toast"),
 };
@@ -163,8 +163,7 @@ function cardEl(v) {
   return el;
 }
 function refreshCard(v) {
-  const el = els.grid.querySelector(`.card[data-id="${v.id}"]`);
-  if (el) el.innerHTML = cardInner(v);
+  document.querySelectorAll(`.card[data-id="${v.id}"]`).forEach((el) => { el.innerHTML = cardInner(v); });   // grid and "Up next"
 }
 
 // clicks
@@ -181,8 +180,9 @@ els.grid.addEventListener("click", (e) => {
   }
   openPlayer(id);
 });
+const cardAreas = [els.grid, $("#upNext")];
 // hover scrub through sprite
-els.grid.addEventListener("mousemove", (e) => {
+cardAreas.forEach((area) => area.addEventListener("mousemove", (e) => {
   if (document.body.classList.contains("marquee")) return;
   const thumb = e.target.closest(".thumb"); if (!thumb) return;
   const card = thumb.parentElement; const v = state.byId.get(+card.dataset.id);
@@ -195,11 +195,11 @@ els.grid.addEventListener("mousemove", (e) => {
   s.style.backgroundPosition = `${(idx / (SPRITE_FRAMES - 1)) * 100}% 0`;
   thumb.querySelector(".scrub-bar").style.width = `${f * 100}%`;
   card.classList.add("scrubbing");
-});
-els.grid.addEventListener("mouseout", (e) => {
+}));
+cardAreas.forEach((area) => area.addEventListener("mouseout", (e) => {
   const card = e.target.closest(".card");
   if (card && !card.contains(e.relatedTarget)) card.classList.remove("scrubbing");
-});
+}));
 
 // ---------- selection / bulk tagging ----------
 function setSelecting(on) {
@@ -459,10 +459,15 @@ $("#rescanBtn").onclick = async () => {
 async function openPlayer(id) {
   let v;
   try { v = await api("/api/videos/" + id); } catch (e) { return toast(e.message); }
+  // a history entry of its own, so the browser's back button leads to the grid
+  if (!state.cur && els.player.hidden && !openPlayer.first) history.pushState(null, "", location.href);
+  openPlayer.first = false;
   state.cur = v;
   els.player.hidden = false;
-  document.body.style.overflow = "hidden";
-  renderPlayerInfo();
+  document.body.style.overflow = "hidden"; document.body.classList.add("watching");
+  $("#watchCol").style.setProperty("--ar", v.width && v.height ? (v.width / v.height).toFixed(4) : "1.7778");
+  els.player.scrollTop = 0; els.player.focus({ preventScroll: true });
+  renderPlayerInfo(); renderUpNext();
   startPlayback(v.play, 0);
   writeHash();
   api(`/api/videos/${id}/view`, { method: "POST" }).then(() => {
@@ -473,7 +478,8 @@ function closePlayer() {
   els.video.pause();
   els.video.removeAttribute("src"); els.video.load();
   els.player.hidden = true;
-  document.body.style.overflow = "";
+  document.body.style.overflow = ""; document.body.classList.remove("watching");
+  upNext.replaceChildren();
   state.cur = null;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   writeHash();
@@ -484,7 +490,6 @@ function startPlayback(mode, t) {
   const v = state.cur; if (!v) return;
   const vid = els.video;
   state.mode = mode;
-  els.pMode.textContent = mode === "direct" ? "Problems? Transcode" : "Try direct playback";
   vid.onerror = null; vid.onloadedmetadata = null;
   if (mode === "direct") {
     els.tcBar.hidden = true;
@@ -532,7 +537,7 @@ function seekBy(d) {
 function renderPlayerInfo() {
   const v = state.cur;
   els.pTitle.textContent = baseName(v.name); els.pTitle.title = v.name;
-  els.pFolder.textContent = v.folder ? "📁 " + v.folder : "📁 (top folder)";
+  els.pFolder.textContent = "📁 " + (v.folder ? v.folder.split("/").join(" / ") : "(top folder)");
   els.pFolder.onclick = (e) => { e.preventDefault(); if (!v.folder) return; closePlayer(); setQuery(`folder:${quoteTok(v.folder)}`); };
   const rows = [
     ["Length", fmtDur(v.duration)],
@@ -541,11 +546,10 @@ function renderPlayerInfo() {
     ["Video", v.vcodec ? v.vcodec.toUpperCase() + (v.pix_fmt && /10/.test(v.pix_fmt) ? " 10-bit" : "") : ""],
     ["Audio", v.acodec ? v.acodec.toUpperCase() : "none"],
     ["Size", fmtSize(v.size) + (v.bitrate ? ` · ${(v.bitrate / 1e6).toFixed(1)} Mb/s` : "")],
-    ["File date", fmtDate(v.mtime)],
     ["Added", fmtDate(v.added)],
-    ["Watched", v.views ? `${v.views}×` : "never"],
   ].filter((r) => r[1]);
-  els.pMeta.innerHTML = rows.map(([k, val]) => `<dt>${k}</dt><dd>${esc(val)}</dd>`).join("");
+  els.pMeta.innerHTML = rows.map(([k, val]) => `<div><dt>${k}</dt><dd>${esc(val)}</dd></div>`).join("");
+  $("#pStats").textContent = `${v.views ? `Watched ${v.views} time${v.views === 1 ? "" : "s"}` : "First time watching"}  ·  ${fmtDate(v.mtime)}`;
   els.pDownload.href = v.media + "?dl=1";
   renderPlayerTags();
 }
@@ -578,19 +582,45 @@ els.tagForm.addEventListener("submit", async (e) => {
   } catch (err) { toast(err.message); }
 });
 $("#pClose").onclick = closePlayer;
-els.player.addEventListener("click", (e) => { if (e.target === els.player) closePlayer(); });
+// the header stays usable: anything that changes the grid leads back to it
+els.search.addEventListener("input", () => { if (state.cur) closePlayer(); });
+els.sort.addEventListener("change", () => { if (state.cur) closePlayer(); });
+["#brand", "#sidebarToggle", "#filterBtn", "#selectBtn"].forEach((s) => $(s).addEventListener("click", () => { if (state.cur) closePlayer(); }));
 $("#pPrev").onclick = () => step(-1);
 $("#pNext").onclick = () => step(1);
 $("#pRandom").onclick = () => playRandom();
-els.pMode.onclick = () => startPlayback(state.mode === "direct" ? "transcode" : "direct", absTime());
-$("#pThumb").onclick = async () => {
+async function frameAsThumb() {
   const v = state.cur; if (!v) return;
   try {
     const r = await api(`/api/videos/${v.id}/thumb`, { method: "POST", body: { t: absTime() } });
     const it = state.byId.get(v.id); if (it) { it.thumb = r.thumb; it.state = 1; refreshCard(it); }
     toast("Thumbnail updated");
   } catch (err) { toast(err.message); }
+}
+$("#pMore").onclick = () => {
+  if (Date.now() < ctx.mute) return;   // this click just closed the menu
+  const r = $("#pMore").getBoundingClientRect();
+  openMenu(r.right - 220, r.bottom + 6, playerMenu(state.cur).slice(1));   // without Play/Pause
 };
+
+// "Up next": what follows in the current search and order
+const upNext = $("#upNext");
+async function renderUpNext() {
+  const id = state.cur.id, at = () => state.items.findIndex((x) => x.id === id);
+  const want = 12;
+  for (let k = 0; k < 50 && state.loading; k++) await sleep(100);   // opened from a link: wait for the list
+  if (at() >= 0 && state.items.length - at() - 1 < want && !state.done) await loadMore();
+  if (!state.cur || state.cur.id !== id) return;
+  // at the end of the list, carry on from the start
+  const i = at(), list = state.items.slice(i + 1).concat(state.items.slice(0, Math.max(0, i))).slice(0, want);
+  upNext.replaceChildren(...list.map(cardEl));
+  upNext.querySelectorAll(".selected").forEach((c) => c.classList.remove("selected"));
+  $("#upNextBox").hidden = !list.length;
+}
+upNext.addEventListener("click", (e) => {
+  const card = e.target.closest(".card");
+  if (card && Date.now() >= ctx.mute) openPlayer(+card.dataset.id);
+});
 
 async function step(d) {
   if (!state.cur) return;
@@ -674,6 +704,7 @@ async function setWatched(list, watched) {
   } catch (e) { toast(e.message); }
 }
 function tagVideos(list) {
+  if (state.cur) closePlayer();
   if (!state.selecting) setSelecting(true);
   list.forEach((v) => toggleSelect(v.id, true));
   els.bulkTag.focus();
@@ -705,9 +736,9 @@ function cardMenu(v) {
     "-",
     { label: "Add or remove tags…", run: () => tagVideos([v]) },
     v.views ? { label: "Mark as not watched", run: () => setWatched([v], false) } : { label: "Mark as watched", run: () => setWatched([v], true) },
-    { label: state.selected.has(v.id) ? "Deselect" : "Select", run: () => { if (!state.selecting) setSelecting(true); toggleSelect(v.id); state.lastClicked = v.id; } },
+    { label: state.selected.has(v.id) ? "Deselect" : "Select", run: () => { if (state.cur) closePlayer(); if (!state.selecting) setSelecting(true); toggleSelect(v.id); state.lastClicked = v.id; } },
     folder && "-",
-    folder && { label: "Show this folder", run: () => setQuery(`folder:${quoteTok(folder)}`) },
+    folder && { label: "Show this folder", run: () => { if (state.cur) closePlayer(); setQuery(`folder:${quoteTok(folder)}`); } },
     "-",
     { label: "Rename…", run: () => askRename(v) },
     { label: "Delete…", danger: true, run: () => askDelete([v]) },
@@ -722,7 +753,10 @@ function playerMenu(v) {
     "-",
     { label: "Download", run: () => download([v]) },
     { label: "Copy link", run: () => copyText(videoLink(v)) },
-    { label: "Use frame as thumbnail", run: () => $("#pThumb").click() },
+    { label: "Use frame as thumbnail", run: frameAsThumb },
+    state.mode === "direct"
+      ? { label: "Not playing right? Convert live", run: () => startPlayback("transcode", absTime()) }
+      : { label: "Try playing without converting", run: () => startPlayback("direct", absTime()) },
     "-",
     { label: "Rename…", run: () => askRename(v) },
     { label: "Delete…", danger: true, run: () => askDelete([v]) },
@@ -743,18 +777,19 @@ ctx.el.addEventListener("click", (e) => {
   closeMenu(); ctx.items[+b.dataset.i].run();
 });
 ctx.el.addEventListener("contextmenu", (e) => e.preventDefault());
-els.grid.addEventListener("contextmenu", (e) => {
+cardAreas.forEach((area) => area.addEventListener("contextmenu", (e) => {
   const card = e.target.closest(".card"); if (!card || e.shiftKey) return;
   e.preventDefault(); clearTimeout(ctx.press);
   const v = state.byId.get(+card.dataset.id);
   if (v && ctx.el.hidden) openMenu(e.clientX, e.clientY, cardMenu(v));
-});
+}));
 els.video.addEventListener("contextmenu", (e) => {
   if (e.shiftKey || !state.cur || document.fullscreenElement) return;
   e.preventDefault(); openMenu(e.clientX, e.clientY, playerMenu(state.cur));
 });
 // iPhones don't send a contextmenu event for a long press
-els.grid.addEventListener("touchstart", (e) => {
+cardAreas.forEach((area) => {
+area.addEventListener("touchstart", (e) => {
   clearTimeout(ctx.press);
   const card = e.target.closest(".card"); if (!card || e.touches.length > 1) return;
   const { clientX: x, clientY: y } = e.touches[0];
@@ -763,8 +798,9 @@ els.grid.addEventListener("touchstart", (e) => {
     if (v && ctx.el.hidden) { openMenu(x, y, cardMenu(v)); ctx.held = true; }
   }, 550);
 }, { passive: true });
-["touchmove", "touchcancel"].forEach((t) => els.grid.addEventListener(t, () => clearTimeout(ctx.press), { passive: true }));
-els.grid.addEventListener("touchend", () => { clearTimeout(ctx.press); if (ctx.held) { ctx.held = false; ctx.mute = Date.now() + 400; } });
+["touchmove", "touchcancel"].forEach((t) => area.addEventListener(t, () => clearTimeout(ctx.press), { passive: true }));
+area.addEventListener("touchend", () => { clearTimeout(ctx.press); if (ctx.held) { ctx.held = false; ctx.mute = Date.now() + 400; } });
+});
 // any press outside closes the menu, and does nothing else
 document.addEventListener("pointerdown", (e) => {
   if (ctx.el.hidden || ctx.el.contains(e.target)) return;
@@ -836,6 +872,7 @@ del.go.onclick = async () => {
   state.offset -= shown; state.total -= shown;
   if (state.selecting && !state.selected.size) setSelecting(false); else renderBulk();
   state.knownCount = null;
+  if (state.cur) renderUpNext();
   loadTags(); pollStatus(); updateFilters(); if (state.tab === "folders") loadFolders();
   renderStatus(); renderEmpty(); if (!state.done && nearBottom()) loadMore();
   const n = gone.size, bad = r.errors.length;
@@ -843,8 +880,6 @@ del.go.onclick = async () => {
 };
 const selectedVideos = () => state.items.filter((v) => state.selected.has(v.id));
 $("#bulkDelete").onclick = () => askDelete(selectedVideos());
-$("#pRename").onclick = () => askRename(state.cur);
-$("#pDelete").onclick = () => askDelete([state.cur]);
 
 // ---------- drag a box to select (mouse only; a finger scrolls) ----------
 const mq = { el: $("#marquee"), on: false, down: null, x: 0, y: 0, base: null, fresh: false, raf: 0 };
@@ -1274,7 +1309,8 @@ document.addEventListener("keydown", (e) => {
     switch (e.key) {
       case "ArrowRight": if (!onVideo || state.mode === "transcode") { e.preventDefault(); seekBy(e.shiftKey ? 60 : 10); } break;
       case "ArrowLeft": if (!onVideo || state.mode === "transcode") { e.preventDefault(); seekBy(e.shiftKey ? -60 : -10); } break;
-      case " ": case "k": if (!onVideo || e.key === "k") { e.preventDefault(); els.video.paused ? els.video.play() : els.video.pause(); } break;
+      case "/": e.preventDefault(); closePlayer(); els.search.focus(); els.search.select(); break;
+      case " ": case "k": if (e.key === " " && e.target.closest("button, a")) break; if (!onVideo || e.key === "k") { e.preventDefault(); els.video.paused ? els.video.play() : els.video.pause(); } break;
       case "n": step(1); break;
       case "p": step(-1); break;
       case "r": playRandom(); break;
@@ -1310,8 +1346,11 @@ slider.addEventListener("input", () => { document.documentElement.style.setPrope
 window.addEventListener("hashchange", () => {
   const h = readHash();
   if (h.q !== state.q || h.sort !== state.sort) {
-    state.q = h.q; state.sort = h.sort; els.search.value = h.q; els.sort.value = h.sort; reset(); renderTags();
+    state.q = h.q; state.sort = h.sort; els.search.value = h.q; els.sort.value = h.sort; if (state.cur && !h.v) closePlayer(); reset(); renderTags();
   }
+  // back and forward between the grid and a video
+  if (!h.v && state.cur) closePlayer();
+  else if (h.v && /^\d+$/.test(h.v) && (!state.cur || state.cur.id !== +h.v)) { openPlayer.first = true; openPlayer(+h.v); }
 });
 
 // ---------- boot ----------
@@ -1322,5 +1361,5 @@ reset();
 loadTags();
 setTab(state.tab === "folders" ? "folders" : "tags");
 pollStatus();
-if (h.v && /^\d+$/.test(h.v)) openPlayer(+h.v);
+if (h.v && /^\d+$/.test(h.v)) { openPlayer.first = true; openPlayer(+h.v); }
 })();
